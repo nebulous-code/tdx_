@@ -11,7 +11,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { openDatabase } from '../src/db.js';
 import type { Sqlite } from '../src/db.js';
-import { commitVault, createVaultGit, snapshotVault } from '../src/vault-git.js';
+import { commitVault, createVaultGit, packVault, snapshotVault } from '../src/vault-git.js';
 
 const committer = { name: 'alice', email: 'alice@tdx.local' };
 const tmpDirs: string[] = [];
@@ -195,6 +195,70 @@ test('vaultGit.history + versionText: versions across an edit', async () => {
   assert.ok(hist[0].timestamp);
   assert.equal(await vg.versionText('owner1', 'n.md', hist[1].ref), 'v1\n'); // older
   assert.equal(await vg.versionText('owner1', 'n.md', hist[0].ref), 'v2\n'); // newer
+  sqlite.close();
+});
+
+// loose objects live in two-hex-digit dirs; packed ones under objects/pack
+function looseObjects(gitDir: string): number {
+  const objects = path.join(gitDir, 'objects');
+  return fs
+    .readdirSync(objects)
+    .filter((d) => /^[0-9a-f]{2}$/.test(d))
+    .reduce((n, d) => n + fs.readdirSync(path.join(objects, d)).length, 0);
+}
+
+test('packVault: packs loose objects and leaves history unchanged', async () => {
+  const { sqlite, vaultDir, vg } = setupRepo();
+  const { dir } = sqlite.prepare('SELECT dir FROM backup_config WHERE id = 1').get() as {
+    dir: string;
+  };
+  const gitDir = path.join(dir, 'vault.git');
+  assert.equal(await packVault(sqlite), false, 'no repo yet: nothing to pack');
+
+  const note = path.join(vaultDir, 'owner1', 'n.md');
+  for (const v of ['v1', 'v2', 'v3']) {
+    fs.writeFileSync(note, `${v}\n`);
+    await snapshotVault(sqlite, { reason: 'save' });
+  }
+  const before = await vg.history('owner1', 'n.md');
+  assert.ok(looseObjects(gitDir) > 0);
+
+  assert.equal(await packVault(sqlite), true);
+  assert.equal(looseObjects(gitDir), 0);
+  assert.deepEqual(await vg.history('owner1', 'n.md'), before);
+  assert.equal(await vg.versionText('owner1', 'n.md', before[2].ref), 'v1\n');
+
+  // snapshots still land on a packed repo
+  fs.writeFileSync(note, 'v4\n');
+  await snapshotVault(sqlite, { reason: 'save' });
+  assert.equal((await vg.history('owner1', 'n.md')).length, 4);
+  sqlite.close();
+});
+
+test('packVault: a failure is logged, not thrown, and later snapshots still run', async (t) => {
+  const { sqlite, vaultDir } = setupRepo();
+  const { dir } = sqlite.prepare('SELECT dir FROM backup_config WHERE id = 1').get() as {
+    dir: string;
+  };
+  const head = path.join(dir, 'vault.git', 'HEAD');
+  fs.writeFileSync(path.join(vaultDir, 'owner1', 'n.md'), 'v1\n');
+  await snapshotVault(sqlite, { reason: 'save' });
+  const good = fs.readFileSync(head);
+  const logged = t.mock.method(console, 'error', () => {});
+
+  fs.writeFileSync(head, 'not a ref\n'); // git no longer recognizes the repo
+  assert.equal(await packVault(sqlite), false);
+  assert.equal(logged.mock.callCount(), 1);
+
+  fs.writeFileSync(head, good);
+  fs.writeFileSync(path.join(vaultDir, 'owner1', 'n.md'), 'v2\n');
+  assert.ok((await snapshotVault(sqlite, { reason: 'save' }))?.committed);
+  sqlite.close();
+});
+
+test('packVault: no-op when backups are disabled', async () => {
+  const { sqlite } = openDatabase(':memory:');
+  assert.equal(await packVault(sqlite), false);
   sqlite.close();
 });
 

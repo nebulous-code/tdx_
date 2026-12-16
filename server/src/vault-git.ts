@@ -244,6 +244,32 @@ export async function snapshotVault(
   return run;
 }
 
+// Pack the history repo. Every snapshot adds loose objects (one small file each), and a
+// history lookup walks every commit, so on a cold disk cache an unpacked repo means
+// thousands of separate reads. git's own auto-gc only starts at ~6,700 loose objects, long
+// after that hurts. Plain `gc`: it repacks and drops nothing a commit still reaches.
+// Serialized with snapshots + purges; never throws, and a failure leaves the snapshot's own
+// status alone, because the backup itself is fine. Returns whether the repo was packed.
+export async function packVault(sqlite: Sqlite): Promise<boolean> {
+  const run = chain.then(async (): Promise<boolean> => {
+    try {
+      const cfg = sqlite.prepare('SELECT * FROM backup_config WHERE id = 1').get() as
+        | BackupConfigTable
+        | undefined;
+      if (!cfg || !cfg.enabled) return false;
+      const gitDir = path.join(cfg.dir, 'vault.git');
+      if (!fs.existsSync(path.join(gitDir, 'HEAD'))) return false; // nothing snapshotted yet
+      await runGitBare(['gc', '--quiet'], gitDir);
+      return true;
+    } catch (e) {
+      console.error(`vault history could not be packed: ${(e as Error).message}`);
+      return false;
+    }
+  });
+  chain = run;
+  return run;
+}
+
 // ---- permanent delete: obliterate one path from ALL history --------------
 let _filterRepo: boolean | null = null; // cached availability probe
 async function hasFilterRepo(): Promise<boolean> {
