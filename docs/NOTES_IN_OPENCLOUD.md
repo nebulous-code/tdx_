@@ -17,19 +17,21 @@ The work is split around the switch, the moment tdx is pointed at the synced spa
 1. Change 1, keep frontmatter exactly as written. Nothing else matters if an edit loses tags.
 2. Change 2, only the part under "The first version": a save never overwrites a newer file, and a copy never takes a note's place.
 3. Change 3, version history ignores the sync client's files.
-4. Change 4, new notes wait before getting an id.
-5. `t_1290` (note history is slow to open). A synced space can hold far more notes than a vault made in tdx alone, which may make it worse.
+4. Change 4, scans run on a timer, and new notes wait before getting an id.
+5. Change 5, the scan copes with files and folders changed outside tdx.
+6. Change 6, the history repository is packed (`t_1290`, note history is slow to open). It's wanted before the switch, because a synced space adds many more files to history, but it doesn't hold the switch up if it turns out to be a big job (decided 2026-12-16).
 
 **After the switch:**
 
 1. The rest of Change 2: the record of duplicates, the markers, search and the resolve screen.
 2. Images. Notes can embed them (`![[picture.png]]`), which tdx shows as text. The files are untouched either way, so it can wait.
+3. Folder-style links. tdx doesn't resolve `[[Folder/Note]]`. Rather than teach it to, those links are rewritten once as `[[n_####]]` after the notes have ids (decided 2026-12-16), because a readable id also survives a rename or a move.
 
 ## Why tdx can do this almost as it is
 
-The vault is already file-first. The `.md` file is the note and the database is a rebuildable index (`services/notes.ts`); the filename is the title and folders are folders, the same model as Obsidian. Identity is a frontmatter `id:`, so a note renamed or moved outside tdx keeps its links. A `[[t_0278]]` typed in another editor links the note to that task on the next scan. External edits are picked up by `scanVault`, on the sync button, on window focus and nightly.
+The vault is already file-first. The `.md` file is the note and the database is a rebuildable index (`services/notes.ts`); the filename is the title and folders are folders, the same model as Obsidian. Identity is a frontmatter `id:`, so a note renamed or moved outside tdx keeps its links. A `[[t_0278]]` typed in another editor links the note to that task on the next scan. External edits are picked up by `scanVault`, which today runs only from the sync button (Change 4 adds the automatic scans).
 
-What changes is that tdx is no longer the only writer. Text editors on the server, other devices through sync, and the sync client itself all write to the same files, and three things in tdx assume otherwise.
+What changes is that tdx is no longer the only writer. Text editors on the server, other devices through sync, and the sync client itself all write to the same files, and several things in tdx assume otherwise.
 
 ## Change 1. Keep frontmatter exactly as written
 
@@ -69,7 +71,7 @@ A duplicate is shown, never resolved silently, and never hidden. You can see whe
 
 Two guards, with no new table or screen:
 
-- **A save never overwrites a newer file.** The hash check and the copy on disk are built as described under "Using it for a save over a newer file", but instead of opening the resolve screen, tdx says that the note changed on disk and names the file your edits were saved to.
+- **A save never silently overwrites a newer file.** tdx checks for one and asks what to do, as described under "A save over a newer file" below.
 - **A copy never takes a note's place.** When several files carry one id, the scan keeps the file at the row's recorded path as the note and leaves the others alone, by the rule under Detection below. The scan's result names the skipped files, so they aren't silent.
 
 Until the resolve screen exists, duplicates are merged by hand in a text editor.
@@ -81,7 +83,7 @@ The first idea was to give both files new ids and mark the old id as moved. The 
 ### The full design, after the switch
 
 - **Detection.** `scanVault` groups files by id before upserting. When an id has more than one file, the file at the row's recorded path stays the note (the canonical file), and each other file is recorded as a copy of it. If the recorded path is gone and two or more files carry the id, the most recently modified one becomes canonical for the time being. Exactly one file with the id at a new path is still a move, as today.
-- **A record of each duplicate,** in a new `note_duplicates` table: note id, copy path, when it was detected, its source (sync conflict, tdx save, or by hand, told apart by the filename pattern), both files' modified times, and the vault snapshot in which the copy first appeared. The snapshot is the "where the mistake was made": its history shows what each file looked like before and after.
+- **A record of each duplicate,** in a new `note_duplicates` table: note id, copy path, when it was detected, its source (sync conflict or by hand, told apart by the filename pattern), both files' modified times, and the vault snapshot in which the copy first appeared. The snapshot is the "where the mistake was made": its history shows what each file looked like before and after.
 - **Visible everywhere.** The note shows a banner ("2 versions on disk"), and the copy is listed under it in the notes list with a marker, never skipped. A conflicts count sits next to the Needs attention views, so nothing waits unseen. Search includes copies, each marked as a copy of its note, because search is the most likely way to come across one outside the resolve screen (decided 2026-12-12). Links use the canonical file only, so a `[[t_####]]` in a copy doesn't double up a task's links.
 - **The resolve screen.** A side-by-side merge tool: the canonical file on one side and the copy on the other, aligned, with the differences marked hunk by hunk, using the line diff in `frontend/js/line-diff.js` from version history. Side by side rather than a single diff with git-style conflict markers, because it's easier to read (decided 2026-12-12), at the cost of a good deal more frontend. Each hunk can be taken from either side, and the result previews before saving. Besides the per-hunk merge, four whole-note actions:
   - **Keep this one:** the canonical file wins and the copy is deleted.
@@ -90,9 +92,21 @@ The first idea was to give both files new ids and mark the old id as moved. The 
   - **Keep both:** the copy becomes a separate note with a new id and readable id; links stay with the original.
 - **Nothing lost.** Before a resolution deletes anything, a vault snapshot is taken synchronously, so the losing version stays in history and can be restored from the note's version list.
 
-### Using it for a save over a newer file
+### A save over a newer file
 
-The same mechanism replaces both the blunt overwrite and a plain reload or save-as. The editor sends a hash of the text it opened with. If the file on disk no longer matches, the save doesn't overwrite. Instead, tdx writes your edits to disk as a copy beside the note (for example `Name (tdx edit 2026-12-12 1030).md`, same id), records it as a duplicate from a tdx save, and opens the resolve screen. On disk rather than held in tdx's database (decided 2026-12-12), so the edits survive a restart, are visible in other editors and on synced devices, and behave like the sync client's own conflict copies. "Reload" is then "keep this one", "save as" is "keep both", and merging is available too. The hash rather than the modified time, because the sync client can touch a file's time without changing it.
+The editor sends a hash of the note body it opened with. If the body on disk no longer matches, the server refuses the save and changes nothing, and tdx opens a popup saying that the note changed on disk, with three choices (decided 2026-12-16):
+
+- **Overwrite:** your version replaces the one on disk. A vault snapshot is taken first, so the replaced version stays in the note's history. If version history is turned off, the popup says that the other version can't be recovered.
+- **Save as a new note:** your version becomes a separate note beside the original, for example `Name (tdx edit 2026-12-12 1030).md`, with its own id. The original keeps its id, its links and the text on disk. Its own id rather than the same one, because a second file with the same id wouldn't be visible in tdx until the resolve screen exists.
+- **Discard and refresh:** your edits are dropped and the editor loads the version on disk.
+
+Closing the popup without choosing saves nothing and returns to the editor with your edits still there. The next save asks again.
+
+A popup rather than saving a copy automatically, because a conflict needs one decision at the moment it happens, and then it's over. The cost is that the edits exist only in the browser until a choice is made.
+
+Every way of saving a note goes through the check: the full editor, the side drawer, and ticking a checkbox in a rendered note, which saves the whole note behind the scenes.
+
+The hash rather than the modified time, because the sync client can touch a file's time without changing it. The body rather than the whole file, because tdx's own id writeback changes the file without changing the text, and would raise a false conflict. The frontmatter is read fresh from disk at every save (Change 1), so a change there isn't lost.
 
 ## Change 3. Version history ignores the sync client's files
 
@@ -100,6 +114,25 @@ The scanner already skips dot-files and dot-folders, but the vault's git snapsho
 
 Version history covers everything else in the space, including files that aren't markdown (decided 2026-12-12: the whole space is wanted in history).
 
-## Change 4. New notes wait before getting an id
+## Change 4. Scans run on a timer, and new notes wait before getting an id
+
+tdx scans on the server every 5 minutes and when its window gets focus, as well as from the sync button (decided 2026-12-16). Today only the button scans, so an edit made elsewhere stays out of sight until someone presses it. The timer is on the server because the wait below has to end even when no browser is open. The scan request says whether the button or an automatic scan made it, because the two treat new notes differently.
 
 The scan writes an `id:` into any note without one. For a note just started on another device, that edit could land while it's still being typed, and make a conflict on its own. So automatic scans skip a note that has no id until its file has gone 15 minutes without a change, and the sync button gives it one straight away (decided 2026-12-16). Until then the note isn't listed in tdx, since the id is what it's listed by. Notes that already have an id are scanned as today.
+
+## Change 5. The scan copes with files and folders changed outside tdx
+
+Each of these was reproduced on 2026-12-16 with throwaway files.
+
+- **One bad file no longer stops the scan.** A known note whose file has lost its `id:` line, or two notes whose filenames were swapped, makes the scan fail on the unique-path rule, and every note after it goes unindexed until the file is repaired by hand. A file at a known note's path with no id gets that note's id back, so its links survive. Swapped names are handled as two moves. Any other file that can't be indexed is skipped and named in the scan's result, so the rest of the vault still gets scanned.
+- **A renamed folder is followed.** tdx keeps the old name and path today, and creating a note in that folder fails. Each folder has a marker file, `.tdx-folder.json`, with the folder's id, so a known id at a new path, with the old path gone, is a rename: the row's name, path and parent are updated. This comes before the switch because reorganizing folders outside tdx is expected (decided 2026-12-16).
+- **A copied folder gets its own id.** The copy carries the same marker as the original, and today it never shows up as a folder. If the original is still there, the copy's marker is rewritten with a new id.
+- **Links resolve after every file is indexed.** A `[[Name]]` link to a note that hasn't been scanned yet is dropped today, and only a full scan picks it up later. The UI has no full scan. The scan indexes all the files first and resolves links second, and a new or renamed note also connects the links already waiting for its name. One ordinary scan is then enough for a new vault.
+
+The first scan also writes a marker into every folder that lacks one, as well as an id into every note. Whether the sync client should carry the markers to other devices is settled on the deployment side. Without its marker, a renamed folder is treated as a new one and loses its color and icon, but its notes keep their ids and links.
+
+## Change 6. The history repository is packed
+
+Opening a note's history walks every snapshot, and tdx never packs the repository, so each object is its own small file on disk. The first lookup after the disk cache goes cold is slow, and repeats are quick. On a copy of a real repository, packing took under a second, cut the files opened for one lookup from thousands to four, and returned the same history (tested 2026-12-16).
+
+tdx runs `git gc` after the nightly snapshot, inside the same lock as snapshots and purges so they can't collide. Packing deletes no history that a snapshot still reaches.
