@@ -27,6 +27,9 @@ export function parseNote(raw: string): ParsedNote {
   if (m) {
     body = raw.slice(m[0].length).replace(/^\n/, ''); // drop the one separator blank line
     for (const line of m[1].split('\n')) {
+      // only top-level keys: an indented `id:` or a `- review:` item belongs to the user's own
+      // nested value, and must never be taken for the managed one
+      if (/^[\s#-]/.test(line)) continue;
       const i = line.indexOf(':');
       if (i === -1) continue;
       const key = line.slice(0, i).trim();
@@ -44,7 +47,8 @@ function fmScalar(v: string): string {
   return /[:#"']|^\s|\s$/.test(v) ? `"${v.replace(/"/g, '\\"')}"` : v;
 }
 
-// Build a full note file (used for app-created/edited notes, where we own the file).
+// Build a full note file. Only for notes tdx CREATES, which have no foreign frontmatter —
+// an edit goes through editNoteText, because this would drop anything but `key: value`.
 // Title is the filename, so the frontmatter is just the managed id + any extra keys.
 export function serializeNote(opts: {
   id: string;
@@ -75,6 +79,53 @@ export function setFrontmatterId(raw: string, id: string): string {
     return m[0].replace(/^id\s*:.*$/m, `id: ${id}`) + raw.slice(m[0].length);
   }
   return raw.replace(/^---\n/, `---\nid: ${id}\n`);
+}
+
+// Set, replace or remove one managed top-level frontmatter line, leaving every other line
+// byte-for-byte. Continuation lines (indented or `- ` items) under a replaced key go with it,
+// since on their own they'd be invalid YAML. A new key lands right under `id:`, so the text
+// must already carry one.
+function setManagedLine(raw: string, key: string, value: string | null): string {
+  const m = raw.match(FRONTMATTER);
+  if (!m) return raw;
+  const lines = m[1].split('\n');
+  const isKey = (l: string, k: string) => l.startsWith(k) && /^\s*:/.test(l.slice(k.length));
+  const next = value === null ? [] : [`${key}: ${fmScalar(value)}`];
+  const at = lines.findIndex((l) => isKey(l, key));
+  if (at === -1) {
+    lines.splice(lines.findIndex((l) => isKey(l, 'id')) + 1, 0, ...next);
+  } else {
+    let end = at + 1;
+    while (end < lines.length && /^(\s+\S|-\s)/.test(lines[end])) end++;
+    lines.splice(at, end - at, ...next);
+  }
+  return `---\n${lines.join('\n')}${raw.slice('---\n'.length + m[1].length)}`;
+}
+
+// Edit an existing note's text, touching only what tdx owns: the `id:` and `review:` lines
+// and the body. Everything else in the frontmatter (lists, nested values, comments, order)
+// and the spacing before the body stay exactly as written. A field left undefined, or equal
+// to what the file already says, changes nothing.
+export function editNoteText(
+  raw: string,
+  edit: { id: string; body?: string; review?: string | null },
+): string {
+  let out = parseNote(raw).id === edit.id ? raw : setFrontmatterId(raw, edit.id);
+  const current = parseNote(out);
+  if (edit.review !== undefined) {
+    const review = edit.review || null;
+    if (review !== (current.frontmatter.review || null))
+      out = setManagedLine(out, 'review', review);
+  }
+  if (edit.body !== undefined && edit.body !== current.body) {
+    let head = out.slice(0, out.length - current.body.length);
+    if (!head.endsWith('\n')) head += '\n'; // the file ended right at the closing fence
+    // parseNote drops one blank line after the header; if the new body starts with one and the
+    // file has none, add the separator so the body's own line isn't the one dropped
+    if (edit.body.startsWith('\n') && !head.endsWith('\n\n')) head += '\n';
+    out = head + edit.body;
+  }
+  return out;
 }
 
 export interface ExtractedLinks {

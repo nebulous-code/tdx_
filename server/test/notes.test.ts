@@ -138,6 +138,29 @@ test('sync indexes an externally-created file and writes back a frontmatter id',
   assert.ok(hits.json().some((h: { id: string; title: string }) => h.title === 'external'));
 });
 
+test("saving in tdx keeps the file's own frontmatter; its tags never become labels", async () => {
+  const labelsBefore = (await j('GET', '/api/labels')).json();
+  const header = 'tags:\n  - first\n  - second\n# mine\nsource:\n  id: nested';
+  fs.writeFileSync(vp('Tagged.md'), `---\n${header}\n---\ntext with #inline tag`);
+  await j('POST', '/api/notes/sync');
+  const { id } = (await j('GET', '/api/notes'))
+    .json()
+    .find((n: { title: string }) => n.title === 'Tagged');
+  const note = (await j('GET', `/api/notes/${id}`)).json();
+  assert.deepEqual(note.labels, []);
+  assert.deepEqual((await j('GET', '/api/labels')).json(), labelsBefore);
+
+  // the editor always sends every field, so this is the shape of a real save
+  const save = (patch: object) => j('PUT', `/api/notes/${id}`, { ...note, ...patch });
+  await save({ body: 'edited' });
+  assert.equal(onDisk('Tagged.md'), `---\nid: ${id}\n${header}\n---\nedited`);
+  await save({ body: 'edited', title: 'Tagged Renamed', reviewAt: '2027-01-30' });
+  assert.equal(
+    onDisk('Tagged Renamed.md'),
+    `---\nid: ${id}\nreview: 2027-01-30\n${header}\n---\nedited`,
+  );
+});
+
 test('a rename on disk keeps the note id (so its links would survive)', async () => {
   const note = (await j('POST', '/api/notes', { title: 'Movable', body: 'stays put' })).json();
   fs.renameSync(vp(note.path), vp('moved-note.md'));

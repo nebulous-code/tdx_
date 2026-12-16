@@ -16,6 +16,7 @@ import { abs, vaultBase, vaultRoot } from '../vault.js';
 import { reconcileFolders } from './folders.js';
 import {
   type ExtractedLinks,
+  editNoteText,
   extractLinks,
   injectFrontmatterId,
   parseNote,
@@ -401,7 +402,8 @@ export async function createNote(
 }
 
 // Editing the title renames the file on disk (identity is the frontmatter id, so
-// links survive). Body is rewritten in place; extra frontmatter is preserved.
+// links survive). Only the body and the managed `id:`/`review:` lines are rewritten; the rest
+// of the file stays exactly as written.
 export async function updateNote(
   db: DB,
   owner: string,
@@ -422,8 +424,8 @@ export async function updateNote(
     .executeTakeFirst();
   if (!row || row.tombstoned) return null;
   const oldRel = row.path;
-  const parsed = parseNote(fs.readFileSync(abs(owner, oldRel), 'utf8'));
-  const body = patch.body ?? parsed.body;
+  const raw = fs.readFileSync(abs(owner, oldRel), 'utf8');
+  const content = editNoteText(raw, { id, body: patch.body, review: patch.reviewAt });
   const wantName =
     patch.title !== undefined ? sanitizeName(patch.title) : path.basename(oldRel, '.md');
   // a folderId change moves the file into that folder's dir (default: keep current dir)
@@ -431,15 +433,9 @@ export async function updateNote(
   if (baseRel === '.') baseRel = '';
   if (patch.folderId !== undefined) baseRel = await folderBaseRel(db, owner, patch.folderId);
   const newRel = uniqueFile(owner, baseRel ? path.join(baseRel, wantName) : wantName, oldRel);
-  // preserve extra frontmatter; review: is its own key (set/kept/cleared via reviewAt)
-  const fm: Record<string, string> = {};
-  for (const [k, v] of Object.entries(parsed.frontmatter)) if (k !== 'review') fm[k] = v;
-  const review = patch.reviewAt !== undefined ? patch.reviewAt : parsed.frontmatter.review || null;
-  if (review) fm.review = review;
-  const content = serializeNote({ id, body, frontmatter: fm });
   // Write content in place, then atomically rename — so a crash never leaves two
   // files sharing one frontmatter id (the old write-new + unlink-old window).
-  fs.writeFileSync(abs(owner, oldRel), content);
+  if (content !== raw) fs.writeFileSync(abs(owner, oldRel), content);
   if (newRel !== oldRel) fs.renameSync(abs(owner, oldRel), abs(owner, newRel));
   const note = await scanFile(db, owner, newRel);
   if (patch.labels !== undefined) {
