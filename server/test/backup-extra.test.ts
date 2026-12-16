@@ -196,6 +196,10 @@ test('runBackup + prune: retention keeps newest N, removes older', async () => {
   assert.ok(!fs.existsSync(path.join(d, 'tdx-20200101-000000.db-wal')));
   assert.ok(!fs.existsSync(path.join(d, 'tdx-20200101-000000.db-shm')));
 
+  // the backup also packs the vault history, so opening it stays quick
+  const packs = fs.readdirSync(path.join(d, 'vault.git', 'objects', 'pack'));
+  assert.ok(packs.some((f) => f.endsWith('.pack')));
+
   // disable so no timer survives this test
   bk.updateConfig({ enabled: false });
 });
