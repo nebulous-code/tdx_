@@ -713,6 +713,10 @@ export const NoteSyncResponseSchema = Type.Object({
     }),
     { description: 'Files carrying the id of a note that lives in another file. Not indexed.' },
   ),
+  skipped: Type.Array(Type.Object({ path: Type.String(), error: Type.String() }), {
+    description: "Files and folders that couldn't be read or indexed. The rest were scanned.",
+  }),
+  folders: Type.Array(FolderSchema, { description: 'Every folder, as it is after the scan.' }),
 });
 
 // ---- vault version control (docs/VAULT_VERSION_CONTROL.md) ------------------

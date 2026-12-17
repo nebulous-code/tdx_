@@ -56,3 +56,48 @@ export function abs(owner: string, relPath: string): string {
   }
   return p;
 }
+
+export interface VaultProblem {
+  path: string;
+  error: string;
+}
+export interface VaultWalk {
+  files: string[]; // every .md, relative to the owner's root
+  dirs: string[]; // every subdir, parents before their children
+  unreadable: VaultProblem[]; // subdirs that couldn't be listed: what's inside is unknown, not gone
+}
+export function walkVault(owner: string): VaultWalk {
+  const root = vaultRoot(owner);
+  const out: VaultWalk = { files: [], dirs: [], unreadable: [] };
+  const walk = (rel: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true });
+    } catch (err) {
+      if (!rel) throw err; // the vault itself: nothing can be said about any of it
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+        out.unreadable.push({ path: rel, error: problemText(err) });
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue; // skip dotfiles/dirs (e.g. .obsidian)
+      if (ent.isSymbolicLink()) continue; // don't follow symlinks out of the vault
+      const p = path.join(rel, ent.name);
+      if (ent.isDirectory()) {
+        out.dirs.push(p);
+        walk(p);
+      } else if (ent.isFile() && ent.name.endsWith('.md')) out.files.push(p);
+    }
+  };
+  walk('');
+  return out;
+}
+export function isUnder(dirs: VaultProblem[], relPath: string): boolean {
+  return dirs.some((d) => relPath === d.path || relPath.startsWith(`${d.path}/`));
+}
+export function problemText(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === 'EACCES' || code === 'EPERM') return 'permission denied';
+  if (code === 'SQLITE_CONSTRAINT_PRIMARYKEY') return 'its id belongs to a note of another user';
+  return (err as Error).message;
+}

@@ -7030,7 +7030,9 @@
                     "scanned",
                     "updated",
                     "tombstoned",
-                    "copies"
+                    "copies",
+                    "skipped",
+                    "folders"
                   ],
                   "properties": {
                     "scanned": {
@@ -7063,6 +7065,94 @@
                           "notePath": {
                             "description": "The file that is the note.",
                             "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "skipped": {
+                      "description": "Files and folders that couldn't be read or indexed. The rest were scanned.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "path",
+                          "error"
+                        ],
+                        "properties": {
+                          "path": {
+                            "type": "string"
+                          },
+                          "error": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "folders": {
+                      "description": "Every folder, as it is after the scan.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "parentId",
+                          "name",
+                          "path",
+                          "color",
+                          "glyph",
+                          "collapsed",
+                          "position",
+                          "createdAt",
+                          "updatedAt",
+                          "readableId"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "parentId": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "color": {
+                            "type": "string"
+                          },
+                          "glyph": {
+                            "type": "string"
+                          },
+                          "collapsed": {
+                            "type": "boolean"
+                          },
+                          "position": {
+                            "type": "integer"
+                          },
+                          "createdAt": {
+                            "type": "string"
+                          },
+                          "updatedAt": {
+                            "type": "string"
+                          },
+                          "readableId": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
                           }
                         }
                       }

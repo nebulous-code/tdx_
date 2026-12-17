@@ -288,12 +288,13 @@ test('scan writes a known folder’s missing marker back, with its id and stylin
   assert.equal(fs.readFileSync(marker, 'utf8'), '{ half');
 });
 
-test('scan gives no marker to a new dir at the old name of a folder renamed outside', async () => {
+test('a new dir at the old name of a folder renamed outside is a new folder', async () => {
   const f = (await j('POST', '/api/folders', { name: 'Was' })).json();
   fs.renameSync(vp('Was'), vp('Now'));
   fs.mkdirSync(vp('Was'));
   await j('POST', '/api/notes/sync', { mode: 'changed' });
-  assert.ok(!fs.existsSync(vp('Was/.tdx-folder.json')));
+  const fresh = JSON.parse(fs.readFileSync(vp('Was/.tdx-folder.json'), 'utf8'));
+  assert.notEqual(fresh.id, f.id);
   assert.equal(JSON.parse(fs.readFileSync(vp('Now/.tdx-folder.json'), 'utf8')).id, f.id);
 });
 

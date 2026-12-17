@@ -27,6 +27,7 @@ import {
   NoteVersionSchema,
 } from '../schemas.js';
 import { PreconditionFailed, checkIfMatch, etag } from '../services/concurrency.js';
+import { listFolders } from '../services/folders.js';
 import {
   EmptyVaultError,
   createNote,
@@ -114,7 +115,8 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       const { mode, auto } = request.query as { mode?: 'incremental' | 'full'; auto?: boolean };
       if (auto) {
         try {
-          return await autoScan(app.db, app.vaultGit, request.user!.id);
+          const s = await autoScan(app.db, app.vaultGit, request.user!.id);
+          return { ...s, folders: await listFolders(app.db, request.user!.id) };
         } catch (err) {
           if (err instanceof EmptyVaultError) return reply.code(409).send({ error: err.message });
           throw err;
@@ -122,7 +124,7 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       }
       const summary = await scanVault(app.db, request.user!.id, mode ?? 'incremental');
       app.vaultGit.scheduleSnapshot(); // capture externally-edited files just reconciled
-      return summary;
+      return { ...summary, folders: await listFolders(app.db, request.user!.id) };
     },
   );
 

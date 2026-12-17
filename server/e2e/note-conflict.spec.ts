@@ -175,11 +175,12 @@ test('the popup says whether the other version can be recovered', async ({ page 
 
 test('opening tdx and coming back to it pick up outside changes quietly', async ({ page }) => {
   let copies: object[] = [];
+  let skipped: object[] = [];
   let status = 200;
   await page.route('**/api/notes/sync?auto=true', async (route) => {
     const r = await route.fetch();
     if (status !== 200) return route.fulfill({ status, json: { error: 'the folder is missing' } });
-    return route.fulfill({ response: r, json: { ...(await r.json()), copies } });
+    return route.fulfill({ response: r, json: { ...(await r.json()), copies, skipped } });
   });
   const focus = async () => {
     await page.waitForTimeout(1100); // focus events within a second count as one
@@ -206,6 +207,10 @@ test('opening tdx and coming back to it pick up outside changes quietly', async 
   await again;
   await page.waitForTimeout(300);
   await expect(toast(page, 'skipped')).toHaveCount(0);
+
+  skipped = [{ path: 'Locked', error: 'permission denied' }];
+  await focus();
+  await expect(toast(page, "1 item couldn't be read: Locked")).toHaveCount(1);
 
   // so is a failure, until a scan has worked again
   status = 409;
@@ -240,4 +245,33 @@ test('sync names the copies it skipped', async ({ page }) => {
   await page.goto('/#/notes');
   await page.getByText('sync', { exact: true }).click();
   await expect(toast(page, '1 copy skipped: Meeting Notes copy.md')).toBeVisible();
+});
+
+test('folders changed outside show in the sidebar without a reload', async ({ page }) => {
+  const name = `Outside ${uniq()}`;
+  await page.goto('/#/notes');
+  await expect(page.getByTestId('note-quickadd')).toBeVisible();
+  const made = await page.request.post('/api/folders', { data: { name } });
+  const { id } = await made.json();
+  const row = (text: string) => page.locator('.sidebar').getByText(text, { exact: true });
+  const focus = async () => {
+    await page.waitForTimeout(1100);
+    const done = page.waitForResponse('**/api/notes/sync?auto=true');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await done;
+  };
+  await expect(row(name)).toBeHidden();
+  await focus();
+  await expect(row(name)).toBeVisible();
+
+  // showing it must not count as an edit to send back
+  const writes: string[] = [];
+  page.on('request', (r) => {
+    if (r.method() !== 'GET' && r.url().includes('/api/folders')) writes.push(r.url());
+  });
+  await page.request.put(`/api/folders/${id}`, { data: { name: `${name} new` } });
+  await focus();
+  await expect(row(`${name} new`)).toBeVisible();
+  await page.waitForTimeout(600);
+  expect(writes).toEqual([]);
 });

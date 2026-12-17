@@ -133,9 +133,9 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
       if (await denyAccess(app, request, reply, 'folder', id, 'write')) return;
       const res = await deleteFolder(app.db, request.user!.id, id);
       if (res === 'not-empty')
-        return reply
-          .code(409)
-          .send({ error: 'folder is not empty (move or delete its contents first)' });
+        return reply.code(409).send({
+          error: 'folder is not empty (it can hold files tdx does not list, such as images)',
+        });
       return reply.code(204).send();
     },
   );

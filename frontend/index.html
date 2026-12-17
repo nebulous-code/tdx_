@@ -1124,7 +1124,7 @@ const app = createApp({
     // record the synced baseline. _suppress stops the resulting change from
     // scheduling a redundant write.
     applyState(s){
-      this._suppress = true;
+      this._suppress = true; this._unsaved = false;
       if(s.projects){ this.store.projects.splice(0, this.store.projects.length, ...s.projects); }
       if(s.calendars){ this.store.calendars.splice(0, this.store.calendars.length, ...s.calendars); }
       if(s.folders){ this.store.folders.splice(0, this.store.folders.length, ...s.folders); }
@@ -1140,6 +1140,7 @@ const app = createApp({
       // Never write before a successful load: a failed hydrate leaves the store
       // holding sample/stale data, and pushing that would clobber the server.
       if(!this.loaded) return;
+      this._unsaved = false;
       const prev = this._lastSaved || window.Sync.empty();
       // rename propagation: rewrite saved-query tokens for any entity renamed since the last
       // sync, BEFORE snapshotting, so the rewrite rides the same diff (see query-rebind.js).
@@ -1165,6 +1166,7 @@ const app = createApp({
       for(const t of ['projects','calendars','folders','labels','savedQueries','tasks']) for(const id of d[t].updates) ops.push({ type:t, action:'update', id });
       for(const t of ['tasks','savedQueries','labels','folders','calendars','projects']) for(const id of d[t].deletes) ops.push({ type:t, action:'delete', id });
       if(!ops.length) return;
+      this._saving = (this._saving||0)+1;   // applyFolders waits for this
       for(const op of ops){
         const ok = await this.syncOp(op, curr);
         if(ok){
@@ -1175,6 +1177,7 @@ const app = createApp({
         }
         // on failure leave the baseline stale → the next watcher fire retries it.
       }
+      this._saving--;
     },
     // Capture the pre- AND post-change state of one persist batch as a ring entry (t_0425). Each
     // update keeps a DEEP COPY of the entity's 'before' and 'after' records (records hold arrays — a
@@ -1304,7 +1307,9 @@ const app = createApp({
           body: body ? JSON.stringify(body) : undefined });
         if(res.status===401){ this.handleAuthExpired(); return false; }
         if(res.ok) return true;
-        this.store.toast('save failed ('+res.status+')');
+        // a refused delete says why; "save failed (409)" wouldn't
+        const why = method==='DELETE' && res.status===409 ? (await res.json()).error : null;
+        this.store.toast(why || 'save failed ('+res.status+')', why ? { duration: 5000 } : undefined);
         return false;
       }catch(e){ this.store.toast('offline — change not saved'); return false; }
     },
@@ -1330,6 +1335,20 @@ const app = createApp({
       // loaded stays false: the app shows whatever is in memory but won't save
       // until a reload succeeds, so it can't overwrite good server state.
     },
+    // Show the folders as a scan left them (renamed, added or gone outside tdx). Only what came
+    // from the server may enter the list this way, so skip it if a change made here was waiting,
+    // on its way, or happened since `since` (the folders would be older than it). The next scan
+    // brings them again.
+    applyFolders(folders, since){
+      if(!folders || since===null || since!==this.editMark()) return;
+      const rec = (list)=>JSON.stringify(window.Sync.snapshot({ folders:list }).folders);
+      if(rec(folders)===rec(this.store.folders)) return;
+      this._suppress = true;
+      this.store.folders.splice(0, this.store.folders.length, ...folders);
+      this._lastSaved.folders = window.Sync.snapshot(this.store).folders;   // already on the server
+      this.$nextTick(()=>{ this._suppress = false; });
+    },
+    editMark(){ return (this._unsaved || this._saving) ? null : (this._edits||0); },
     // pull the authoritative state after a server-side cascade (archive)
     async resync(){
       try{
@@ -1345,13 +1364,15 @@ const app = createApp({
       // coming back to the window fires both focus and visibilitychange
       if(!this.loaded || document.visibilityState==='hidden' || this._autoBusy || Date.now()-(this._autoAt||0) < 1000) return;
       this._autoBusy = true;
+      const mark = this.editMark();
       try{
         const r = await fetch('/api/notes/sync?auto=true', { method:'POST', credentials:'include' });
         if(r.ok){
           this._autoFailed = false;
           const s = await r.json();
-          const fresh = this.newCopies(s.copies);
-          if(fresh.length) this.store.toast(this.store.copiesMsg(fresh), { duration: 8000 });
+          this.applyFolders(s.folders, mark);
+          const fresh = this.newProblems(s);
+          if(fresh) this.store.toast(fresh, { duration: 8000 });
           if(this.store.view.kind==='notes') this.store.notesRev++;        // the list reloads itself
           else if(s.updated || s.tombstoned) await this.store.fetchNotes();   // names for [[links]]
         } else if((r.status===409 || r.status===500) && !this._autoFailed){
@@ -1362,15 +1383,16 @@ const app = createApp({
       }catch(e){ /* offline */ }
       this._autoBusy = false; this._autoAt = Date.now();
     },
-    // The copies this browser hasn't been told about yet. The current ones are remembered, so a
-    // copy that's still there isn't announced on every visit.
-    newCopies(copies){
-      const key = 'tdx.seenCopies.'+this.store.currentUser.id;
-      let seen = [];
-      try{ seen = JSON.parse(localStorage.getItem(key)) || []; }catch(e){ /* none, or storage is off */ }
-      const fresh = copies.filter(c=>!seen.includes(c.path));
-      try{ localStorage.setItem(key, JSON.stringify(copies.map(c=>c.path))); }catch(e){ /* storage is off */ }
-      return fresh;
+    // The message for what this browser hasn't been told about yet ('' if nothing). The current
+    // ones are remembered, so a copy that's still there isn't announced on every visit.
+    newProblems({ copies, skipped }){
+      const key = 'tdx.seenScanProblems.'+this.store.currentUser.id;
+      const now = { copies: copies.map(c=>c.path), skipped: skipped.map(x=>x.path) };
+      let seen = null;
+      try{ seen = JSON.parse(localStorage.getItem(key)); }catch(e){ /* storage is off */ }
+      try{ localStorage.setItem(key, JSON.stringify(now)); }catch(e){ /* storage is off */ }
+      const fresh = (list, old)=>list.filter(x=>!(old||[]).includes(x.path));
+      return this.store.scanProblemsMsg({ copies: fresh(copies, seen && seen.copies), skipped: fresh(skipped, seen && seen.skipped) });
     },
     // ---- auth / session lifecycle ----
     async checkSession(){
@@ -1393,7 +1415,7 @@ const app = createApp({
         // That stringify ran per-keystroke and made typing in a big store (e.g. a task's notes field)
         // lag badly. persist()'s own Sync.diff is the real change-detector, so a spurious wake no-ops.
         this.$watch(()=>[this.store.tasks,this.store.projects,this.store.calendars,this.store.folders,this.store.labels,this.store.savedQueries],
-          ()=>{ if(this._suppress) return; clearTimeout(this._save); this._save=setTimeout(this.persist,300); },
+          ()=>{ if(this._suppress) return; this._edits=(this._edits||0)+1; this._unsaved=true; clearTimeout(this._save); this._save=setTimeout(this.persist,300); },
           { deep:true });
         this._watchAttached = true;
       }
@@ -1615,17 +1637,22 @@ const app = createApp({
       return [];
     };
     this.store.syncNotes = async () => {
+      const mark = this.editMark();
       try{
         const r = await fetch('/api/notes/sync', { method:'POST', credentials:'include' });
         if(r.status===401){ this.handleAuthExpired(); return null; }
-        if(r.ok){ const s = await r.json(); this.newCopies(s.copies); return s; }   // its toast names them all
+        if(r.ok){ const s = await r.json(); this.newProblems(s); this.applyFolders(s.folders, mark); return s; }   // its toast names them all
       }catch(e){ this.store.toast('offline — sync failed'); }
       return null;
     };
-    // "2 copies skipped: a.md, b.md" — files that share a note's id and were left alone
-    this.store.copiesMsg = (copies) => {
-      const more = copies.length>3 ? ' +'+(copies.length-3)+' more' : '';
-      return copies.length+(copies.length===1 ? ' copy' : ' copies')+' skipped: '+copies.slice(0,3).map(c=>c.path).join(', ')+more;
+    // What a scan left out, '' if nothing: "2 copies skipped: a.md, b.md" (they share a note's id)
+    // and "1 item couldn't be read: c.md" (a file or folder; permissions, usually)
+    this.store.scanProblemsMsg = ({ copies, skipped }) => {
+      const names = (l)=>l.slice(0,3).map(x=>x.path).join(', ')+(l.length>3 ? ' +'+(l.length-3)+' more' : '');
+      const parts = [];
+      if(copies.length) parts.push(copies.length+(copies.length===1 ? ' copy' : ' copies')+' skipped: '+names(copies));
+      if(skipped.length) parts.push(skipped.length+(skipped.length===1 ? ' item' : ' items')+' couldn\'t be read: '+names(skipped));
+      return parts.join(' · ');
     };
     // open a note from anywhere (e.g. a link chip on a task/event): switch to the
     // notes app and tell it which note to open (NotesView consumes pendingNoteId)

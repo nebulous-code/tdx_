@@ -789,9 +789,8 @@ window.NotesView = {
       const s = await this.store.syncNotes();
       if (!s) return;
       await this.load();
-      // files that share a note's id are left alone; name them so they aren't silent
-      const c = s.copies || [], skipped = c.length ? ' · ' + this.store.copiesMsg(c) : '';
-      this.store.toast(`synced · ${s.updated} updated · ${s.tombstoned} removed${skipped}`, c.length ? { duration: 8000 } : undefined);
+      const left = this.store.scanProblemsMsg(s);   // what was left out, so it isn't silent
+      this.store.toast(`synced · ${s.updated} updated · ${s.tombstoned} removed${left && ' · ' + left}`, left ? { duration: 8000 } : undefined);
     },
   },
   template: `

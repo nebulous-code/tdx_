@@ -5,12 +5,13 @@ import type { DB } from '../db.js';
 import {
   type TaskJson,
   rowToCalendar,
-  rowToFolder,
+  type rowToFolder,
   rowToLabel,
   rowToProject,
   rowToSavedQuery,
   rowToTask,
 } from '../schemas.js';
+import { listFolders } from './folders.js';
 
 export interface Bootstrap {
   projects: ReturnType<typeof rowToProject>[];
@@ -60,14 +61,7 @@ export async function readBootstrap(db: DB, ownerId: string): Promise<Bootstrap>
     .orderBy('position')
     .orderBy('id')
     .execute();
-  const folders = await db
-    .selectFrom('folders')
-    .selectAll()
-    .where('owner_id', '=', ownerId)
-    .where('archived', '=', 0)
-    .orderBy('position')
-    .orderBy('id')
-    .execute();
+  const folders = await listFolders(db, ownerId);
 
   // labels per (non-archived) task, in a single pass; deterministic by label_id
   const tls = await db
@@ -88,7 +82,7 @@ export async function readBootstrap(db: DB, ownerId: string): Promise<Bootstrap>
   return {
     projects: projects.map(rowToProject),
     calendars: calendars.map(rowToCalendar),
-    folders: folders.map(rowToFolder),
+    folders,
     tasks: tasks.map((t) => rowToTask(t, byTask.get(t.id) ?? [])),
     labels: labels.map(rowToLabel),
     savedQueries: savedQueries.map(rowToSavedQuery),
