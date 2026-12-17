@@ -13,8 +13,10 @@ import { allocateReadableId, newId } from '../ids.js';
 import { rowToFolder } from '../schemas.js';
 import { type VaultProblem, abs, isUnder, problemText, vaultLocked, vaultRoot } from '../vault.js';
 import { checkIfMatch } from './concurrency.js';
+import { catchUp } from './notes.js'; // a cycle, fine: only called at run time
 
 const MARKER = '.tdx-folder.json';
+const DEFAULT_COLOR = '#ffb000';
 
 // one path segment: strip filesystem-illegal chars (no slashes → single level)
 function sanitizeSeg(name: string): string {
@@ -35,13 +37,16 @@ interface Marker {
 function readMarker(owner: string, relDir: string): Marker | null {
   try {
     const m = JSON.parse(fs.readFileSync(abs(owner, path.join(relDir, MARKER)), 'utf8'));
-    return m && typeof m.id === 'string' ? m : null;
+    if (!m || typeof m.id !== 'string') return null;
+    // anyone can edit this file, and a color that isn't text would stop the whole scan
+    return { ...m, color: typeof m.color === 'string' ? m.color : DEFAULT_COLOR };
   } catch {
     return null;
   }
 }
+// The dir must exist. Making it here would bring back one that was just renamed or deleted
+// outside tdx, as an empty folder holding the id of the real one.
 function writeMarker(owner: string, relDir: string, m: Marker): void {
-  fs.mkdirSync(abs(owner, relDir), { recursive: true });
   fs.writeFileSync(abs(owner, path.join(relDir, MARKER)), `${JSON.stringify(m, null, 2)}\n`);
 }
 
@@ -79,6 +84,50 @@ export async function getFolder(db: DB, owner: string, id: string) {
   return row ? rowToFolder(row) : null;
 }
 
+// The folder's row, with its path checked first: see currentRow in notes.ts.
+// For callers that hold the vault lock.
+export async function currentFolder(db: DB, owner: string, id: string) {
+  const load = () =>
+    db
+      .selectFrom('folders')
+      .selectAll()
+      .where('id', '=', id)
+      .where('owner_id', '=', owner)
+      .where('archived', '=', 0)
+      .executeTakeFirst();
+  const row = await load();
+  if (!row) return null;
+  // no readable marker in a dir that's there = this folder, with its marker lost
+  const found = readMarker(owner, row.path)?.id;
+  if (found === id || (!found && fs.existsSync(abs(owner, row.path)))) return row;
+  await catchUp(db, owner);
+  return (await load()) ?? null;
+}
+
+// tdx is about to put a folder at a path that is free on disk. If a folder is still recorded
+// there, its directory was deleted or moved outside tdx and no scan has seen it yet: catch up, so
+// the path is free in the rows too, for the folder and for the notes that were inside it.
+async function releasePath(db: DB, owner: string, relDir: string): Promise<void> {
+  const recordedThere = async () =>
+    (
+      await db
+        .selectFrom('folders')
+        .select(['id', 'path'])
+        .where('owner_id', '=', owner)
+        .where('archived', '=', 0)
+        .execute()
+    ).filter((r) => r.path === relDir || r.path.startsWith(`${relDir}/`));
+  if (!(await recordedThere()).length) return;
+  await catchUp(db, owner);
+  // only when catching up couldn't (the whole vault is empty)
+  for (const r of await recordedThere())
+    await db
+      .updateTable('folders')
+      .set({ archived: 1, updated_at: new Date().toISOString() })
+      .where('id', '=', r.id)
+      .execute();
+}
+
 export interface FolderCreateInput {
   id?: string;
   name: string;
@@ -101,20 +150,17 @@ async function createFolderUnlocked(db: DB, owner: string, input: FolderCreateIn
   vaultRoot(owner);
   const id = input.id ?? newId();
   const now = new Date().toISOString();
-  const color = input.color ?? '#ffb000';
+  const color = input.color ?? DEFAULT_COLOR;
   const glyph = input.glyph ?? DEFAULT_GLYPH.folder; // schema-validated on the way in (a.9)
   let baseRel = '';
   if (input.parentId) {
-    const parent = await db
-      .selectFrom('folders')
-      .select('path')
-      .where('id', '=', input.parentId)
-      .where('owner_id', '=', owner)
-      .executeTakeFirst();
+    const parent = await currentFolder(db, owner, input.parentId);
     baseRel = parent?.path ?? '';
   }
   const seg = uniqueSeg(owner, baseRel, sanitizeSeg(input.name));
   const relDir = baseRel ? path.join(baseRel, seg) : seg;
+  await releasePath(db, owner, relDir);
+  fs.mkdirSync(abs(owner, relDir), { recursive: true });
   writeMarker(owner, relDir, { id, color, glyph });
   const m = await db
     .selectFrom('folders')
@@ -147,12 +193,14 @@ export const createFolder = vaultLocked(createFolderUnlocked);
 // folder + note path in the DB (the dir move already relocated the files).
 async function moveSubtreePaths(db: DB, owner: string, oldRel: string, newRel: string) {
   if (oldRel === newRel) return;
+  await releasePath(db, owner, newRel); // first: a scan after the move would see it half done
   fs.renameSync(abs(owner, oldRel), abs(owner, newRel));
   const reprefix = (p: string) => (p === oldRel ? newRel : newRel + p.slice(oldRel.length));
   const folders = await db
     .selectFrom('folders')
     .select(['id', 'path'])
     .where('owner_id', '=', owner)
+    .where('archived', '=', 0) // one deleted earlier at this path isn't what is moving
     .execute();
   for (const f of folders) {
     if (f.path === oldRel || f.path.startsWith(`${oldRel}/`)) {
@@ -187,13 +235,9 @@ async function updateFolderUnlocked(
   patch: FolderPatch,
   ifMatch?: string,
 ) {
-  const row = await db
-    .selectFrom('folders')
-    .selectAll()
-    .where('id', '=', id)
-    .where('owner_id', '=', owner)
-    .where('archived', '=', 0)
-    .executeTakeFirst();
+  // the new parent first: finding that it moved runs a scan, which can change this path too
+  if (patch.parentId) await currentFolder(db, owner, patch.parentId);
+  const row = await currentFolder(db, owner, id);
   if (!row) return null;
   checkIfMatch(ifMatch, row.updated_at);
 
@@ -205,12 +249,7 @@ async function updateFolderUnlocked(
     let baseRel = '';
     const parentId = patch.parentId !== undefined ? patch.parentId : row.parent_id;
     if (parentId) {
-      const parent = await db
-        .selectFrom('folders')
-        .select('path')
-        .where('id', '=', parentId)
-        .where('owner_id', '=', owner)
-        .executeTakeFirst();
+      const parent = await currentFolder(db, owner, parentId);
       baseRel = parent?.path ?? '';
     }
     const seg = uniqueSeg(owner, baseRel, sanitizeSeg(patch.name ?? row.name));
@@ -232,9 +271,10 @@ async function updateFolderUnlocked(
     .where('owner_id', '=', owner)
     .execute();
 
-  // keep the on-disk marker's styling in step
+  // keep the on-disk marker's styling in step (the dir can be gone, see writeMarker)
   const fresh = (await getFolder(db, owner, id))!;
-  writeMarker(owner, fresh.path, { id, color: fresh.color, glyph: fresh.glyph });
+  if (fs.existsSync(abs(owner, fresh.path)))
+    writeMarker(owner, fresh.path, { id, color: fresh.color, glyph: fresh.glyph });
   return fresh;
 }
 export const updateFolder = vaultLocked(updateFolderUnlocked);
@@ -257,13 +297,7 @@ async function deleteFolderUnlocked(
   owner: string,
   id: string,
 ): Promise<boolean | 'not-empty'> {
-  const row = await db
-    .selectFrom('folders')
-    .selectAll()
-    .where('id', '=', id)
-    .where('owner_id', '=', owner)
-    .where('archived', '=', 0)
-    .executeTakeFirst();
+  const row = await currentFolder(db, owner, id);
   if (!row) return false;
   const sub = await db
     .selectFrom('folders')
@@ -297,9 +331,11 @@ export const deleteFolder = vaultLocked(deleteFolderUnlocked);
 export async function reconcileFolders(
   db: DB,
   owner: string,
-  dirs: string[],
+  walked: string[],
   unreadable: VaultProblem[],
 ): Promise<VaultProblem[]> {
+  // indexing takes a while, and a dir can be renamed or deleted in the meantime
+  const dirs = walked.filter((d) => fs.existsSync(abs(owner, d)));
   const problems: VaultProblem[] = [];
   // a marker that can't be written doesn't stop the scan: the folder is still known by its path
   const tryWriteMarker = (dir: string, m: Marker) => {
@@ -324,7 +360,7 @@ export async function reconcileFolders(
   const mint = (dir: string) => {
     const m = markers.get(dir);
     const id = newId();
-    const color = m?.color ?? '#ffb000';
+    const color = m?.color ?? DEFAULT_COLOR;
     // COERCE, don't trust: .tdx-folder.json lives in the user's own vault, so its glyph never
     // passed through a request schema. Anything not in the picker's list becomes the default,
     // or a hand-edited marker could smuggle a glyph past the a.9 lock.
@@ -344,13 +380,19 @@ export async function reconcileFolders(
     // the rest are copies made outside tdx, marker and all: each becomes its own folder
     for (const dir of withId) {
       if (dir !== original) {
-        mint(dir);
+        // a folder already known here stays that folder: the copy landed on it, or an earlier
+        // scan gave it an id that couldn't be written to its marker
+        const known = rowByPath.get(dir);
+        if (known && !known.archived && !dirsById.has(known.id)) {
+          tryWriteMarker(dir, { id: known.id, color: known.color, glyph: known.glyph });
+          ids.set(dir, known.id);
+        } else mint(dir);
         continue;
       }
       const m = markers.get(dir)!;
       ids.set(dir, id);
       styles.set(dir, {
-        color: m.color ?? '#ffb000',
+        color: m.color,
         glyph: coerceGlyph(m.glyph, DEFAULT_GLYPH.folder),
       });
     }

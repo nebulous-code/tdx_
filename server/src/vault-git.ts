@@ -177,9 +177,10 @@ export async function commitVault(opts: {
     }
   }
 
-  // 4. skip-if-clean
+  // 4. skip if nothing is staged. An over-size file left out by step 3 still shows here, as
+  //    untracked (`??`) or unstaged (` M`); counting it would make an empty commit, which fails.
   const porcelain = await runGit(['status', '--porcelain'], gitDir, vaultDir);
-  const changed = porcelain.split('\n').filter((l) => l.trim().length > 0).length;
+  const changed = porcelain.split('\n').filter((l) => /^[^ ?]/.test(l)).length;
   if (changed === 0) return { committed: false, changed: 0 };
 
   // 5. commit with an explicit identity (no persistent git config needed)
@@ -390,6 +391,7 @@ export interface VaultGit {
   pause(): void;
   resume(): void;
   enabled(): boolean;
+  keeps(owner: string, relPath: string): Promise<boolean>;
   history(owner: string, relPath: string): Promise<VaultVersion[]>;
   versionText(owner: string, relPath: string, ref: string): Promise<string>;
   lastLiveRef(owner: string, relPath: string): Promise<string | null>;
@@ -440,6 +442,23 @@ export function createVaultGit(sqlite: Sqlite): VaultGit {
     },
     enabled() {
       return !!repo();
+    },
+
+    // Whether a snapshot would include this file: backups are on and no ignore rule covers it.
+    async keeps(owner, relPath) {
+      const r = repo();
+      if (!r) return false;
+      const rel = `${owner}/${relPath}`;
+      const { maxBytes } = readIgnoreRules(sqlite);
+      const size = fs.statSync(path.join(r.vaultDir, rel), { throwIfNoEntry: false })?.size ?? 0;
+      if (maxBytes != null && size > maxBytes) return false;
+      if (!ready(r)) return true; // no repo to ask yet
+      try {
+        await runGit(['check-ignore', '-q', '--', rel], r.gitDir, r.vaultDir);
+        return false; // exit 0 = ignored
+      } catch (err) {
+        return (err as { code?: unknown }).code === 1; // 1 = not ignored; anything else = unknown
+      }
     },
 
     async history(owner, relPath) {

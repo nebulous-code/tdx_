@@ -1,4 +1,4 @@
-// markdown.test.ts — setFrontmatterId (used by restore): replace-or-insert the managed
+// markdown.test.ts — setFrontmatterId (used by restore and the scan): replace-or-insert the managed
 // id so a restored version can't fork a duplicate note or grow a second `id:` line; and
 // editNoteText (used by every save): only the managed lines and the body may change.
 
@@ -24,6 +24,21 @@ test('setFrontmatterId: replaces an existing id (no duplicate line)', () => {
 test('setFrontmatterId: adds a frontmatter block when there is none', () => {
   const out = setFrontmatterId('just body\n', 'n_1');
   assert.match(out, /^---\nid: n_1\n---\n\njust body/);
+});
+
+test('setFrontmatterId: fills in an empty id line', () => {
+  const out = setFrontmatterId('---\nid:\nk: v\n---\nbody', 'n_1');
+  assert.equal(out, '---\nid: n_1\nk: v\n---\nbody');
+  assert.equal(parseNote(out).id, 'n_1');
+});
+
+test('a managed key that appears more than once ends up on one line', () => {
+  const twice = '---\nid: n1\nid:\nreview: 2026-01-01\nk: v\nreview: 2026-02-02\n---\nbody';
+  assert.equal(
+    editNoteText(twice, { id: 'n1', review: '2030-01-01' }),
+    '---\nid: n1\nreview: 2030-01-01\nk: v\n---\nbody',
+  );
+  assert.equal(editNoteText(twice, { id: 'n1', review: null }), '---\nid: n1\nk: v\n---\nbody');
 });
 
 // ---- editNoteText -----------------------------------------------------------

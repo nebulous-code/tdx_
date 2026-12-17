@@ -136,6 +136,25 @@ test('a checkbox asks; two quick ones on an unchanged note do not', async ({ pag
   expect(await bodyOf(page, note.id)).toBe('intro\n\n- [ ] theirs\n- [ ] two');
 });
 
+test('a save does not undo a rename or review date made elsewhere', async ({ page }) => {
+  const note = await makeNote(page, 'original');
+  await openEditor(page, note.id);
+  const title = `${note.title} renamed`;
+  const moved = await page.request.put(`/api/notes/${note.id}`, {
+    data: { title, reviewAt: '2030-01-02' },
+  });
+  expect(moved.ok()).toBeTruthy();
+  await page.keyboard.press('i');
+  const area = page.locator('.note-editor textarea');
+  await area.fill('mine');
+  await area.press('Escape');
+  await expect.poll(() => bodyOf(page, note.id)).toBe('mine');
+  await expect(popup(page)).toBeHidden();
+  const now = await (await page.request.get(`/api/notes/${note.id}`)).json();
+  expect([now.title, now.reviewAt]).toEqual([title, '2030-01-02']);
+  await expect(page.getByTestId('note-title')).toHaveValue(title);
+});
+
 test('the shortcut letters are underlined with no gap after them', async ({ page }) => {
   await conflict(page);
   const labels = await popup(page)
@@ -274,4 +293,75 @@ test('folders changed outside show in the sidebar without a reload', async ({ pa
   await expect(row(`${name} new`)).toBeVisible();
   await page.waitForTimeout(600);
   expect(writes).toEqual([]);
+});
+
+// a folder made through the API and brought into the sidebar by a scan
+async function outsideFolder(page: Page) {
+  const name = `Folder ${uniq()}`;
+  const { id } = await (await page.request.post('/api/folders', { data: { name } })).json();
+  await page.goto('/#/notes');
+  await expect(page.locator('.sidebar').getByText(name, { exact: true })).toBeVisible();
+  const scan = async () => {
+    await page.waitForTimeout(1100);
+    const done = page.waitForResponse('**/api/notes/sync?auto=true');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await done;
+  };
+  const rename = (to: string) => page.request.put(`/api/folders/${id}`, { data: { name: to } });
+  const onServer = async () =>
+    (await (await page.request.get('/api/bootstrap')).json()).folders.find(
+      (f: { id: string }) => f.id === id,
+    );
+  const edit = (patch: object) =>
+    page.evaluate(
+      ([i, p]) => {
+        const { store } = window as any;
+        Object.assign(store.folderById(i), p);
+      },
+      [id, patch] as const,
+    );
+  return { id, name, scan, rename, onServer, edit };
+}
+
+test('the folder popup saves after a scan replaced the folder, and keeps an outside rename', async ({
+  page,
+}) => {
+  const f = await outsideFolder(page);
+  await page.locator('.sidebar').getByText(f.name, { exact: true }).click({ button: 'right' });
+  const modal = page.locator('.modal').filter({ hasText: 'icon' });
+  await expect(modal).toBeVisible();
+  await f.rename(`${f.name} new`);
+  await f.scan();
+  await expect(page.locator('.sidebar').getByText(`${f.name} new`, { exact: true })).toBeVisible();
+  await modal.locator('.swatch').nth(3).click();
+  const before = (await f.onServer()).color;
+  await modal.getByText('save ↵').click();
+  await expect.poll(async () => (await f.onServer()).color).not.toBe(before);
+  expect((await f.onServer()).name).toBe(`${f.name} new`);
+});
+
+test('undo does not take back a folder rename made outside', async ({ page }) => {
+  const f = await outsideFolder(page);
+  await f.edit({ collapsed: true });
+  await expect.poll(async () => (await f.onServer()).collapsed).toBe(true);
+  await f.rename(`${f.name} new`);
+  await f.scan();
+  await expect(page.locator('.sidebar').getByText(`${f.name} new`, { exact: true })).toBeVisible();
+  await page.keyboard.press('Control+z');
+  await page.waitForTimeout(600);
+  expect((await f.onServer()).name).toBe(`${f.name} new`);
+});
+
+test('a folder change that could not be sent survives a scan and is sent later', async ({
+  page,
+}) => {
+  const f = await outsideFolder(page);
+  await page.route('**/api/folders/*', (route) => route.abort());
+  await f.edit({ name: `${f.name} mine` });
+  await expect(toast(page, 'offline')).toBeVisible();
+  await page.unroute('**/api/folders/*');
+  await f.scan();
+  await expect(page.locator('.sidebar').getByText(`${f.name} mine`, { exact: true })).toBeVisible();
+  await f.edit({ collapsed: true }); // the next change sends both
+  await expect.poll(async () => (await f.onServer()).name).toBe(`${f.name} mine`);
 });

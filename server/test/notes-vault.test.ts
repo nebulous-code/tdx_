@@ -74,6 +74,32 @@ test('overwriting a newer file saves that version to history first', async () =>
   assert.match(fs.readFileSync(file, 'utf8'), /from tdx/);
 });
 
+test('a note left out of history is offered as unrecoverable, and can still be overwritten', async () => {
+  const setRules = (rules: object | null) =>
+    ctx.sqlite
+      .prepare('UPDATE backup_config SET vault_ignore_rules = ? WHERE id = 1')
+      .run(rules && JSON.stringify(rules));
+  const cases = [
+    { globs: ['Ignored*'], maxBytes: null },
+    { globs: [], maxBytes: 5 },
+  ];
+  for (const [i, rules] of cases.entries()) {
+    setRules(rules);
+    await snapshot();
+    const n = (await j('POST', '/api/notes', { title: `Ignored ${i}`, body: 'theirs' })).json();
+    const put = (hash: string, query = '') =>
+      app.inject({
+        method: 'PUT',
+        url: `/api/notes/${n.id}${query}`,
+        headers: { cookie, 'if-match': `"${hash}"` },
+        payload: { body: 'mine' },
+      });
+    assert.equal((await put('old')).json().historyEnabled, false);
+    assert.equal((await put(n.bodyHash, '?overwrite=true')).json().body, 'mine');
+  }
+  setRules(null);
+});
+
 // ---- Feature A ----
 test('history + version + restore round trip', async () => {
   const n = (await j('POST', '/api/notes', { title: 'VC', body: 'v1' })).json();
@@ -125,6 +151,18 @@ test('archive → list → unarchive', async () => {
   assert.ok(
     !(await j('GET', '/api/notes/archived')).json().some((a: { id: string }) => a.id === n.id),
   );
+});
+
+test('unarchiving does not replace a newer note with the same name', async () => {
+  const old = (await j('POST', '/api/notes', { title: 'Same', body: 'old text' })).json();
+  await snapshot();
+  await j('DELETE', `/api/notes/${old.id}`);
+  const newer = (await j('POST', '/api/notes', { title: 'Same', body: 'new text' })).json();
+  await snapshot();
+  const back = (await j('POST', `/api/notes/${old.id}/unarchive`)).json();
+  assert.deepEqual([back.id, back.path, back.body], [old.id, 'Same 2.md', 'old text']);
+  const kept = (await j('GET', `/api/notes/${newer.id}`)).json();
+  assert.deepEqual([kept.path, kept.body], ['Same.md', 'new text']);
 });
 
 test('permanent delete: archive-first required, then purges history + record', async () => {

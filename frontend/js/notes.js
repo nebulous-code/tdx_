@@ -682,7 +682,8 @@ window.NotesView = {
     // the wire payload — labels + reviewAt included, or a save from here would look like a
     // patch that leaves them behind (the drawer sets them; the full editor must too)
     payload(title) {
-      return { id: this.sel?.id, bodyHash: this.sel?.bodyHash, title, body: this.draft.body, folderId: this.draft.folderId,
+      const was = { ...this.saved, reviewAt: this.saved.reviewAt || null };
+      return { was, id: this.sel?.id, bodyHash: this.sel?.bodyHash, title, body: this.draft.body, folderId: this.draft.folderId,
         reviewAt: this.draft.reviewAt || null, labels: [...this.draft.labels] };
     },
     // One save at a time. Each carries the hash the one before it returned, so a quick second

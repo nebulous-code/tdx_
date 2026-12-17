@@ -24,12 +24,11 @@ import {
   withVaultLock,
 } from '../vault.js';
 import { checkIfMatch } from './concurrency.js';
-import { reconcileFolders } from './folders.js';
+import { currentFolder, reconcileFolders } from './folders.js';
 import {
   type ExtractedLinks,
   editNoteText,
   extractLinks,
-  injectFrontmatterId,
   parseNote,
   serializeNote,
   setFrontmatterId,
@@ -115,14 +114,12 @@ export async function scanFile(db: DB, owner: string, relPath: string): Promise<
   const f = await indexFile(db, owner, relPath);
   if (!f) return null;
   await reconcileFileLinks(db, owner, f.id, f.links);
-  if (f.newName) await connectWaitingLinks(db, owner, new Set([f.newName]), new Set([f.id]));
   return getNote(db, owner, f.id);
 }
 
 interface IndexedFile {
   id: string;
   links: ExtractedLinks;
-  newName: string | null; // set when [[Name]] may start resolving to this note
 }
 
 // Everything scanFile does except links, which need the notes they point at to be indexed
@@ -145,7 +142,7 @@ async function indexFile(
   let id = parsed.id;
   if (!id) {
     id = giveId ?? newId();
-    fs.writeFileSync(absPath, injectFrontmatterId(raw, id)); // gentle writeback
+    fs.writeFileSync(absPath, setFrontmatterId(raw, id)); // gentle writeback
   }
   const title = path.basename(relPath, '.md'); // the filename IS the title (Obsidian model)
   const mtime = fs.statSync(absPath).mtime.toISOString();
@@ -173,7 +170,7 @@ async function indexFile(
   // owner-scoped lookup: a foreign note with the same frontmatter id is NOT ours to update
   const existing = await db
     .selectFrom('notes')
-    .select(['title', 'tombstoned'])
+    .select('id')
     .where('id', '=', id)
     .where('owner_id', '=', owner)
     .executeTakeFirst();
@@ -213,8 +210,7 @@ async function indexFile(
       .execute();
   }
   await refreshFts(db, id, owner, title, parsed.body);
-  const renamed = !existing || existing.tombstoned || existing.title !== title;
-  return { id, links: extractLinks(parsed.body), newName: renamed ? title.toLowerCase() : null };
+  return { id, links: extractLinks(parsed.body) };
 }
 
 // Archive a note whose file is gone: it leaves the list, search and links, and its row stays.
@@ -330,13 +326,29 @@ export async function reconcileFileLinks(
   }
 }
 
-// A [[Name]] written before that note existed (or had that name) has no edge. Given names that
-// just appeared, add the edges waiting for them. `skip` = notes whose links are already current.
+// Names that mean another note than they did: a new note's, a new title, or one of two notes
+// with the same name after the other is gone.
+function changedNames(before: Map<string, string>, after: Map<string, string>): Set<string> {
+  return new Set([...after].filter(([n, id]) => before.get(n) !== id).map(([n]) => n));
+}
+
+// Index a change to one note, then connect the links waiting for a name it changed. Wrap only
+// the change itself: a catch-up scan inside it moves links too, and wouldn't be seen here.
+async function relinking<T>(db: DB, owner: string, change: () => Promise<T>): Promise<T> {
+  const before = await noteNames(db, owner);
+  const result = await change();
+  await connectWaitingLinks(db, owner, changedNames(before, await noteNames(db, owner)));
+  return result;
+}
+
+// A [[Name]] written before that note existed (or had that name) has no edge, or one to a newer
+// note with the same name. Given names that just appeared, redo the links of the notes that use
+// them. `skip` = notes whose links are already current.
 async function connectWaitingLinks(
   db: DB,
   owner: string,
   appeared: Set<string>,
-  skip: Set<string>,
+  skip: Set<string> = new Set(),
 ): Promise<void> {
   if (!appeared.size) return;
   // the indexed bodies, so no file is read; only notes with a link in them can be waiting
@@ -346,36 +358,15 @@ async function connectWaitingLinks(
   const names = await noteNames(db, owner);
   for (const { id, body } of linking.rows) {
     if (skip.has(id)) continue;
-    for (const name of extractLinks(body).notes) {
-      const target = appeared.has(name.toLowerCase()) ? names.get(name.toLowerCase()) : undefined;
-      if (!target || target === id) continue;
-      const has = await db
-        .selectFrom('note_links')
-        .select('id')
-        .where('origin_note_id', '=', id)
-        .where('target_type', '=', 'note')
-        .where('target_id', '=', target)
-        .executeTakeFirst();
-      if (has) continue;
-      await db
-        .insertInto('note_links')
-        .values({
-          id: newId(),
-          owner_id: owner,
-          origin_note_id: id,
-          target_type: 'note',
-          target_id: target,
-          rel: relFor('note'),
-          created_at: new Date().toISOString(),
-        })
-        .execute();
-    }
+    const links = extractLinks(body);
+    if (links.notes.some((name) => appeared.has(name.toLowerCase())))
+      await reconcileFileLinks(db, owner, id, links, names);
   }
 }
 
 // ---- scanVault: drive indexFile over the whole vault ------------------------
 // Enumerate *.md, (re)index changed files, then detect deletions → tombstone.
-// `incremental` skips files whose mtime matches the row; `full` rescans all.
+// `incremental` skips files whose mtime and id match the row; `full` rescans all.
 // Triggers: the sync button, window focus, and a timer (vault-scan.ts) → incremental.
 export interface NoteCopy {
   path: string;
@@ -399,10 +390,9 @@ function mtimeOf(owner: string, relPath: string): Date | null {
 // would collide with someone still typing it in another program or on another device.
 const NEW_NOTE_WAIT_MS = 15 * 60_000;
 
-// No id yet and changed too recently. A time slightly ahead is another device's clock, so it
+// For a note with no id: changed too recently to give it one. A time slightly ahead is another device's clock, so it
 // waits too; one further ahead is wrong, and waiting for it to pass could take forever.
 function stillBeingWritten(owner: string, relPath: string): boolean {
-  if (idOnDisk(owner, relPath)) return false;
   const mtime = mtimeOf(owner, relPath);
   return !mtime || Math.abs(Date.now() - mtime.getTime()) < NEW_NOTE_WAIT_MS;
 }
@@ -421,8 +411,19 @@ function idOnDisk(owner: string, relPath: string): string | null {
   }
 }
 
+// The file is there but can't be opened, so whose it is can't be told.
+function isUnreadable(owner: string, relPath: string): boolean {
+  try {
+    fs.accessSync(abs(owner, relPath), fs.constants.R_OK);
+    return false;
+  } catch (err) {
+    return !['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '');
+  }
+}
+
 // When several files carry one id, exactly one of them is the note: the file at the row's
-// recorded path if it's still there with that id, else the most recently modified. The rest
+// recorded path if it's still there with that id (or, for a live note, can't be read, because
+// unreadable doesn't mean gone), else the most recently modified. The rest
 // are copies (a sync conflict, a `cp`) and must not be indexed, or whichever was scanned last
 // would take over the note. `ids` need only hold the files about to be scanned: a recorded
 // file that hasn't changed is checked on disk.
@@ -435,17 +436,21 @@ async function findCopies(
   for (const [f, id] of ids) if (id) byId.set(id, [...(byId.get(id) ?? []), f]);
   const rows = await db
     .selectFrom('notes')
-    .select(['id', 'path'])
+    .select(['id', 'path', 'tombstoned'])
     .where('owner_id', '=', owner)
     .execute();
-  const recorded = new Map(rows.map((r) => [r.id, r.path]));
+  const recorded = new Map(rows.map((r) => [r.id, r]));
   const mtime = (f: string) => mtimeOf(owner, f)?.getTime() ?? 0;
 
   const copies: NoteCopy[] = [];
   for (const [noteId, paths] of byId) {
-    const home = recorded.get(noteId);
+    const row = recorded.get(noteId);
+    const home = row?.path;
     const notePath =
-      home && (paths.includes(home) || idOnDisk(owner, home) === noteId)
+      home &&
+      (paths.includes(home) ||
+        idOnDisk(owner, home) === noteId ||
+        (!row.tombstoned && isUnreadable(owner, home)))
         ? home
         : paths.reduce((a, b) => (mtime(b) > mtime(a) ? b : a));
     for (const p of paths) if (p !== notePath) copies.push({ path: p, noteId, notePath });
@@ -463,6 +468,16 @@ export function scanVault(
   opts: { auto?: boolean } = {},
 ): Promise<ScanSummary> {
   return withVaultLock(owner, () => scanVaultUnlocked(db, owner, mode, opts.auto ?? false));
+}
+
+// A scan before acting on a path that turned out to be out of date, for callers that already
+// hold the vault lock. An empty vault is left for the caller to run into.
+export async function catchUp(db: DB, owner: string): Promise<void> {
+  try {
+    await scanVaultUnlocked(db, owner, 'incremental', true);
+  } catch (err) {
+    if (!(err instanceof EmptyVaultError)) throw err;
+  }
 }
 
 async function scanVaultUnlocked(
@@ -483,16 +498,23 @@ async function scanVaultUnlocked(
   const { files, dirs, unreadable } = walkVault(owner);
   if (auto && before.length && !files.length) throw new EmptyVaultError();
 
-  const changed = files.filter((relPath) => {
-    const unchanged = mtimeOf(owner, relPath)?.toISOString() === byPath.get(relPath)?.mtime;
-    if (unchanged && mode !== 'full') return false;
-    return !(auto && stillBeingWritten(owner, relPath));
-  });
-  const ids = new Map(changed.map((f) => [f, idOnDisk(owner, f)]));
+  // Unchanged = the time tdx recorded and the id it recorded. The time alone misses notes that
+  // traded places: files written in one tick of the clock share it, as a first scan's do.
+  const ids = new Map<string, string | null>(); // the files to index → the id in each
+  for (const relPath of files) {
+    const row = byPath.get(relPath);
+    const id = idOnDisk(owner, relPath);
+    const unchanged =
+      id !== null && id === row?.id && mtimeOf(owner, relPath)?.toISOString() === row.mtime;
+    if (unchanged && mode !== 'full') continue;
+    if (auto && !id && stillBeingWritten(owner, relPath)) continue;
+    ids.set(relPath, id);
+  }
   const copies = await findCopies(db, owner, ids);
   const isCopy = new Set(copies.map((c) => c.path));
   const claimed = new Set(ids.values());
 
+  const namesBefore = await noteNames(db, owner);
   const skipped = [...unreadable];
   const indexed: IndexedFile[] = [];
   for (const [relPath, id] of ids) {
@@ -512,20 +534,23 @@ async function scanVaultUnlocked(
     }
   }
 
-  // links go second, when every note they can point at is there
+  // deletion detection — runs AFTER indexing so a move (path rewrite) isn't misread
+  // (a copy of another note saved over this one's file: the file is there, this note isn't)
+  for (const r of await liveNotes())
+    if (isCopy.has(r.path) || (!fs.existsSync(abs(owner, r.path)) && !isUnder(unreadable, r.path)))
+      await tombstone(db, owner, r.id);
+
+  // links go last, when every note they can point at is there and the deleted ones aren't. Names
+  // that now mean another note also cover two notes with one name, when the first one goes.
   const names = await noteNames(db, owner);
   for (const f of indexed) await reconcileFileLinks(db, owner, f.id, f.links, names);
   await connectWaitingLinks(
     db,
     owner,
-    new Set(indexed.flatMap((f) => f.newName ?? [])),
+    changedNames(namesBefore, names),
     new Set(indexed.map((f) => f.id)),
   );
 
-  // deletion detection — runs AFTER indexing so a move (path rewrite) isn't misread
-  for (const r of await liveNotes())
-    if (!fs.existsSync(abs(owner, r.path)) && !isUnder(unreadable, r.path))
-      await tombstone(db, owner, r.id);
   const left = new Set((await liveNotes()).map((r) => r.id));
   const tombstoned = before.filter((r) => !left.has(r.id)).length;
 
@@ -559,14 +584,7 @@ function uniqueFile(owner: string, name: string, keep?: string): string {
 // resolve a folderId → its vault-relative dir ('' for root / unknown)
 async function folderBaseRel(db: DB, owner: string, folderId?: string | null): Promise<string> {
   if (!folderId) return '';
-  const f = await db
-    .selectFrom('folders')
-    .select('path')
-    .where('id', '=', folderId)
-    .where('owner_id', '=', owner)
-    .where('archived', '=', 0)
-    .executeTakeFirst();
-  return f?.path ?? '';
+  return (await currentFolder(db, owner, folderId))?.path ?? '';
 }
 
 async function createNoteUnlocked(
@@ -587,7 +605,7 @@ async function createNoteUnlocked(
   const relPath = uniqueFile(owner, baseRel ? path.join(baseRel, name) : name);
   const frontmatter = input.reviewAt ? { review: input.reviewAt } : undefined;
   fs.writeFileSync(abs(owner, relPath), serializeNote({ id, body: input.body ?? '', frontmatter }));
-  const note = (await scanFile(db, owner, relPath))!;
+  const note = (await relinking(db, owner, () => scanFile(db, owner, relPath)))!;
   if (input.labels?.length) {
     await setNoteLabels(db, owner, id, input.labels);
     return (await getNote(db, owner, id))!;
@@ -595,6 +613,20 @@ async function createNoteUnlocked(
   return note;
 }
 export const createNote = vaultLocked(createNoteUnlocked);
+
+// The note's row, with its path checked first. Between scans a file can be moved by something
+// else, and another note's file can be where this one was; writing or deleting by the old path
+// would then hit the wrong note. So look again before changing anything.
+async function currentRow(db: DB, owner: string, id: string) {
+  const row = await noteRow(db, owner, id);
+  if (!row || row.tombstoned) return null;
+  // no id in a file that's there = this note, with its header lost
+  const found = idOnDisk(owner, row.path);
+  if (found === id || (!found && fs.existsSync(abs(owner, row.path)))) return row;
+  await catchUp(db, owner);
+  const again = await noteRow(db, owner, id);
+  return again && !again.tombstoned ? again : null;
+}
 
 // Editing the title renames the file on disk (identity is the frontmatter id, so
 // links survive). Only the body and the managed `id:`/`review:` lines are rewritten; the rest
@@ -613,13 +645,10 @@ async function updateNoteUnlocked(
   },
   ifMatch?: string,
 ): Promise<NoteJson | null> {
-  const row = await db
-    .selectFrom('notes')
-    .selectAll()
-    .where('id', '=', id)
-    .where('owner_id', '=', owner)
-    .executeTakeFirst();
-  if (!row || row.tombstoned) return null;
+  // the folder first: finding that it moved runs a scan, which can change this note's path too
+  if (patch.folderId) await folderBaseRel(db, owner, patch.folderId);
+  const row = await currentRow(db, owner, id);
+  if (!row) return null;
   const oldRel = row.path;
   const wantName =
     patch.title !== undefined ? sanitizeName(patch.title) : path.basename(oldRel, '.md');
@@ -636,7 +665,7 @@ async function updateNoteUnlocked(
   // files sharing one frontmatter id (the old write-new + unlink-old window).
   if (content !== raw) fs.writeFileSync(abs(owner, oldRel), content);
   if (newRel !== oldRel) fs.renameSync(abs(owner, oldRel), abs(owner, newRel));
-  const note = await scanFile(db, owner, newRel);
+  const note = await relinking(db, owner, () => scanFile(db, owner, newRel));
   if (patch.labels !== undefined) {
     await setNoteLabels(db, owner, id, patch.labels);
     return getNote(db, owner, id);
@@ -646,19 +675,15 @@ async function updateNoteUnlocked(
 export const updateNote = vaultLocked(updateNoteUnlocked);
 
 async function deleteNoteUnlocked(db: DB, owner: string, id: string): Promise<boolean> {
-  const row = await db
-    .selectFrom('notes')
-    .selectAll()
-    .where('id', '=', id)
-    .where('owner_id', '=', owner)
-    .executeTakeFirst();
-  if (!row) return false;
+  if (!(await noteRow(db, owner, id))) return false;
+  const row = await currentRow(db, owner, id);
+  if (!row) return true; // its file was already gone, so the look just now archived it
   try {
     fs.unlinkSync(abs(owner, row.path));
   } catch {
     /* already gone — tombstone anyway */
   }
-  await tombstone(db, owner, id);
+  await relinking(db, owner, () => tombstone(db, owner, id));
   return true;
 }
 export const deleteNote = vaultLocked(deleteNoteUnlocked);
@@ -687,7 +712,8 @@ export async function noteRelPath(db: DB, owner: string, id: string): Promise<st
 // the note's CURRENT id (setFrontmatterId: a pre-id version can't fork a new note, and no
 // duplicate id line), write the file, reconcile the DB shadow. scanFile clears tombstoned,
 // so this doubles as the un-archive path. The write lands as a new commit on the next
-// debounced snapshot — non-destructive and itself reversible.
+// debounced snapshot — non-destructive and itself reversible. If another note's file has the
+// name by now, this one comes back beside it (`Name 2.md`) instead of replacing it.
 export async function restoreNoteVersion(
   db: DB,
   vaultGit: VaultGit,
@@ -698,11 +724,17 @@ export async function restoreNoteVersion(
   const row = await noteRow(db, owner, id);
   if (!row) return null;
   const text = await vaultGit.versionText(owner, row.path, ref);
-  const absPath = abs(owner, row.path);
   await withVaultLock(owner, async () => {
+    const live = await currentRow(db, owner, id);
+    const home = (live ?? row).path;
+    const there = idOnDisk(owner, home);
+    // a file with no id is this note with its header lost, unless this note was archived
+    const taken = there !== id && (there !== null || (!live && fs.existsSync(abs(owner, home))));
+    const relPath = taken ? uniqueFile(owner, home.replace(/\.md$/, '')) : home;
+    const absPath = abs(owner, relPath);
     fs.mkdirSync(path.dirname(absPath), { recursive: true }); // folder may be gone if the note was archived
     fs.writeFileSync(absPath, setFrontmatterId(text, id));
-    await scanFile(db, owner, row.path);
+    await relinking(db, owner, () => scanFile(db, owner, relPath));
   });
   vaultGit.scheduleSnapshot();
   return getNote(db, owner, id);
@@ -744,9 +776,26 @@ export async function unarchiveNote(
 ): Promise<NoteJson | null> {
   const row = await noteRow(db, owner, id);
   if (!row || !row.tombstoned) return null;
-  const ref = await vaultGit.lastLiveRef(owner, row.path);
+  const ref =
+    (await lastRefWithId(vaultGit, owner, row.path, id)) ??
+    (await vaultGit.lastLiveRef(owner, row.path)); // committed before it had an id
   if (!ref) return null; // no committed version to recover
   return restoreNoteVersion(db, vaultGit, owner, id, ref);
+}
+
+// The newest version at a path that is this note. Another note can have taken the name since,
+// and history goes by path.
+async function lastRefWithId(
+  vaultGit: VaultGit,
+  owner: string,
+  relPath: string,
+  id: string,
+): Promise<string | null> {
+  for (const { ref } of await vaultGit.history(owner, relPath)) {
+    const text = await vaultGit.versionText(owner, relPath, ref).catch(() => null); // no file there
+    if (text !== null && parseNote(text).id === id) return ref;
+  }
+  return null;
 }
 
 // Feature B — permanent delete: obliterate every version of the note's file from git

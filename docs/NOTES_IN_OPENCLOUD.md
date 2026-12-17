@@ -43,7 +43,7 @@ tags:
   - second
 ```
 
-comes back as `tags: ` with the items gone. Reproduced 2026-12-12 by running `parseNote` and `serializeNote` on a note with a list. A `tags:` list is common in Obsidian-style notes, and the first edit in tdx to a note with one loses its tags. The scan's id writeback (`injectFrontmatterId`) is not affected: it inserts one line and leaves the rest byte for byte.
+comes back as `tags: ` with the items gone. Reproduced 2026-12-12 by running `parseNote` and `serializeNote` on a note with a list. A `tags:` list is common in Obsidian-style notes, and the first edit in tdx to a note with one loses its tags. The scan's id writeback (`setFrontmatterId`) is not affected: it inserts one line and leaves the rest byte for byte.
 
 The fix: `updateNote` edits the frontmatter surgically, as `setFrontmatterId` already does for the id. It sets, replaces or removes only the lines tdx owns (`id:` and `review:`) and keeps every other line verbatim, lists, comments and ordering included. `serializeNote` stays for notes tdx creates, which have no foreign frontmatter. A test pins the round trip: a note with lists, nested values and comments, edited in tdx, keeps every line but the managed ones.
 
@@ -96,7 +96,7 @@ The first idea was to give both files new ids and mark the old id as moved. The 
 
 The editor sends a hash of the note body it opened with. If the body on disk no longer matches, the server refuses the save and changes nothing, and tdx opens a popup saying that the note changed on disk, with three choices (decided 2026-12-16):
 
-- **Overwrite:** your version replaces the one on disk. A vault snapshot is taken first, so the replaced version stays in the note's history. If version history is turned off, the popup says that the other version can't be recovered.
+- **Overwrite:** your version replaces the one on disk. A vault snapshot is taken first, so the replaced version stays in the note's history. If version history is turned off, or an ignore rule leaves the note out of it, the popup says that the other version can't be recovered.
 - **Save as a new note:** your version becomes a separate note beside the original, for example `Name (tdx edit 2026-12-12 1030).md`, with its own id. The original keeps its id, its links and the text on disk. Its own id rather than the same one, because a second file with the same id wouldn't be visible in tdx until the resolve screen exists.
 - **Discard and refresh:** your edits are dropped and the editor loads the version on disk.
 
@@ -144,6 +144,9 @@ Each of these was reproduced on 2026-12-16 with throwaway files.
 - **The sidebar follows.** Every scan returns the current folders, so one renamed, added or deleted outside tdx shows without a page reload. A saved view that names a folder doesn't follow a rename made outside tdx.
 - **A copied folder gets its own id.** The copy carries the same marker as the original, and today it never shows up as a folder. If the original is still there, the copy's marker is rewritten with a new id.
 - **Links resolve after every file is indexed.** A `[[Name]]` link to a note that hasn't been scanned yet is dropped today, and only a full scan picks it up later. The UI has no full scan. The scan indexes all the files first and resolves links second, and a new or renamed note also connects the links already waiting for its name. One ordinary scan is then enough for a new vault.
+- **Two notes with one name share a link in turn.** `[[Name]]` means the oldest note with that name. When that note is renamed or deleted, its links move to the next one, whether the change was made in tdx or outside it.
+- **tdx checks where a note is before changing it.** Up to 5 minutes can pass before a scan sees a move, and by then another note's file can be where this one was. Saving or deleting by the old path would then write over or delete the wrong note. So before tdx changes a note or folder, it checks that the id on disk matches, and scans first if it doesn't. Restoring an archived note works the same way: if its filename is taken, it comes back beside the other note as `Name 2.md`.
+- **The scan compares ids as well as modified times.** A first scan writes ids into many files so quickly that some get the same modified time. If two of those swapped names, the time alone wouldn't show it. Reading the id from every file costs a little on each scan: 2,000 notes took about 0.14 seconds in a test.
 
 The first scan also writes a marker into every folder that lacks one, as well as an id into every note. Whether the sync client should carry the markers to other devices is settled on the deployment side. Without its marker, a renamed folder is treated as a new one and loses its color and icon, but its notes keep their ids and links.
 

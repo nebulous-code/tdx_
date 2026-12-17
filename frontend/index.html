@@ -1124,7 +1124,7 @@ const app = createApp({
     // record the synced baseline. _suppress stops the resulting change from
     // scheduling a redundant write.
     applyState(s){
-      this._suppress = true; this._unsaved = false;
+      this._suppress = true; this._unsaved = false; this._unsent = false;
       if(s.projects){ this.store.projects.splice(0, this.store.projects.length, ...s.projects); }
       if(s.calendars){ this.store.calendars.splice(0, this.store.calendars.length, ...s.calendars); }
       if(s.folders){ this.store.folders.splice(0, this.store.folders.length, ...s.folders); }
@@ -1140,7 +1140,7 @@ const app = createApp({
       // Never write before a successful load: a failed hydrate leaves the store
       // holding sample/stale data, and pushing that would clobber the server.
       if(!this.loaded) return;
-      this._unsaved = false;
+      this._unsaved = false; this._unsent = false;
       const prev = this._lastSaved || window.Sync.empty();
       // rename propagation: rewrite saved-query tokens for any entity renamed since the last
       // sync, BEFORE snapshotting, so the rewrite rides the same diff (see query-rebind.js).
@@ -1176,6 +1176,7 @@ const app = createApp({
           else this._lastSaved[op.type][op.id] = curr[op.type][op.id];
         }
         // on failure leave the baseline stale → the next watcher fire retries it.
+        else if(ok===null && op.type==='folders') this._unsent = true;   // applyFolders would drop it
       }
       this._saving--;
     },
@@ -1300,6 +1301,7 @@ const app = createApp({
       if(op.action==='update') return this.apiSend('PUT', base+'/'+op.id, curr[op.type][op.id]);
       return this.apiSend('DELETE', base+'/'+op.id, null);
     },
+    // true = done, false = refused, null = the server couldn't take it (offline, or it failed)
     async apiSend(method, url, body){
       try{
         const res = await fetch(url, { method, credentials:'include',
@@ -1310,8 +1312,8 @@ const app = createApp({
         // a refused delete says why; "save failed (409)" wouldn't
         const why = method==='DELETE' && res.status===409 ? (await res.json()).error : null;
         this.store.toast(why || 'save failed ('+res.status+')', why ? { duration: 5000 } : undefined);
-        return false;
-      }catch(e){ this.store.toast('offline — change not saved'); return false; }
+        return res.status>=500 ? null : false;
+      }catch(e){ this.store.toast('offline — change not saved'); return null; }
     },
     async hydrate(){
       try{
@@ -1337,8 +1339,8 @@ const app = createApp({
     },
     // Show the folders as a scan left them (renamed, added or gone outside tdx). Only what came
     // from the server may enter the list this way, so skip it if a change made here was waiting,
-    // on its way, or happened since `since` (the folders would be older than it). The next scan
-    // brings them again.
+    // on its way, still to be retried, or happened since `since` (the folders would be older than
+    // it). The next scan brings them again.
     applyFolders(folders, since){
       if(!folders || since===null || since!==this.editMark()) return;
       const rec = (list)=>JSON.stringify(window.Sync.snapshot({ folders:list }).folders);
@@ -1346,9 +1348,13 @@ const app = createApp({
       this._suppress = true;
       this.store.folders.splice(0, this.store.folders.length, ...folders);
       this._lastSaved.folders = window.Sync.snapshot(this.store).folders;   // already on the server
+      // undoing an older folder edit would put back every field, the outside change included
+      const stack = this._undoStack||[], kept = (e)=>!e.folders;
+      this._undoCursor = stack.slice(0, this._undoCursor==null ? stack.length : this._undoCursor).filter(kept).length;
+      this._undoStack = stack.filter(kept);
       this.$nextTick(()=>{ this._suppress = false; });
     },
-    editMark(){ return (this._unsaved || this._saving) ? null : (this._edits||0); },
+    editMark(){ return (this._unsaved || this._saving || this._unsent) ? null : (this._edits||0); },
     // pull the authoritative state after a server-side cascade (archive)
     async resync(){
       try{
@@ -1542,10 +1548,18 @@ const app = createApp({
     // refuses (412) and the popup asks. The result then carries `conflict`: 'overwrite' (saved),
     // 'copy' (a NEW note holding the edits) or 'discard' (the version on disk). Null = not saved,
     // whether it failed or the popup was cancelled; the caller keeps its edits.
+    // An update leaves out what still is as the editor opened it (n.was): the note can have been
+    // renamed, moved or given a review date outside tdx since, and sending the old value would
+    // undo that without asking. The body always goes; bodyHash covers it.
     this.store.saveNote = async (n) => {
-      const send = (method, url, title, hash) => fetch(url, { method, credentials:'include',
-        headers:{ 'Content-Type':'application/json', ...(hash ? { 'If-Match':'"'+hash+'"' } : {}) },
-        body: JSON.stringify({ title, body:n.body, folderId:n.folderId, reviewAt:n.reviewAt, labels:n.labels }) });
+      const same = (a, b) => JSON.stringify(a)===JSON.stringify(b);
+      const send = (method, url, title, hash) => {
+        const note = { title, folderId:n.folderId, reviewAt:n.reviewAt, labels:n.labels };
+        if(method==='PUT' && n.was) for(const k in note) if(same(note[k], n.was[k])) delete note[k];
+        return fetch(url, { method, credentials:'include',
+          headers:{ 'Content-Type':'application/json', ...(hash ? { 'If-Match':'"'+hash+'"' } : {}) },
+          body: JSON.stringify({ ...note, body:n.body }) });
+      };
       const url = n.id ? '/api/notes/'+n.id : '/api/notes';
       let conflict = null;
       try{

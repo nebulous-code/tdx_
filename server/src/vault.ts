@@ -64,7 +64,7 @@ export interface VaultProblem {
 export interface VaultWalk {
   files: string[]; // every .md, relative to the owner's root
   dirs: string[]; // every subdir, parents before their children
-  unreadable: VaultProblem[]; // subdirs that couldn't be listed: what's inside is unknown, not gone
+  unreadable: VaultProblem[]; // couldn't be listed or opened: what's inside is unknown, not gone
 }
 export function walkVault(owner: string): VaultWalk {
   const root = vaultRoot(owner);
@@ -72,6 +72,9 @@ export function walkVault(owner: string): VaultWalk {
   const walk = (rel: string) => {
     let entries: fs.Dirent[];
     try {
+      // a dir can be listed without being enterable (read but no execute permission), and then
+      // nothing in it can be looked at: not knowing is different from being gone
+      fs.accessSync(path.join(root, rel), fs.constants.X_OK);
       entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true });
     } catch (err) {
       if (!rel) throw err; // the vault itself: nothing can be said about any of it
@@ -83,6 +86,11 @@ export function walkVault(owner: string): VaultWalk {
       if (ent.name.startsWith('.')) continue; // skip dotfiles/dirs (e.g. .obsidian)
       if (ent.isSymbolicLink()) continue; // don't follow symlinks out of the vault
       const p = path.join(rel, ent.name);
+      // a name that isn't UTF-8 comes back altered, so the path leads nowhere
+      if (ent.name.includes('\uFFFD') && !fs.existsSync(path.join(root, p))) {
+        out.unreadable.push({ path: p, error: 'its name is not valid UTF-8' });
+        continue;
+      }
       if (ent.isDirectory()) {
         out.dirs.push(p);
         walk(p);

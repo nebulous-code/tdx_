@@ -61,44 +61,45 @@ export function serializeNote(opts: {
   return `${lines.join('\n')}\n${opts.body.replace(/^\n+/, '')}`;
 }
 
-// Surgically inject a machine id into an externally-authored file (preserves the
-// rest of the frontmatter/body byte-for-byte) — the gentle "writeback" on scan.
-export function injectFrontmatterId(raw: string, id: string): string {
-  if (FRONTMATTER.test(raw)) return raw.replace(/^---\n/, `---\nid: ${id}\n`);
-  return `---\nid: ${id}\n---\n\n${raw}`;
-}
-
-// Like injectFrontmatterId, but REPLACE an existing id rather than prepend a second `id:`
-// line — used by restore, where a historical version may already carry a (possibly stale)
-// id and a pre-id version carries none. No frontmatter → add a block; frontmatter with an
-// id → rewrite that line; frontmatter without an id → insert one after the opening fence.
+// Surgically put a machine id into a file, preserving the rest byte-for-byte. Used by the scan
+// (the gentle "writeback" into an externally-authored file) and by restore, where a historical
+// version may already carry a (possibly stale) id. No frontmatter → add a block; frontmatter
+// with an `id:` line, even an empty one → rewrite that line, because a second one would leave
+// the note's id ambiguous; frontmatter without → insert one after the opening fence.
 export function setFrontmatterId(raw: string, id: string): string {
   const m = raw.match(FRONTMATTER);
   if (!m) return `---\nid: ${id}\n---\n\n${raw}`;
-  if (/^id\s*:.*$/m.test(m[1])) {
-    return m[0].replace(/^id\s*:.*$/m, `id: ${id}`) + raw.slice(m[0].length);
-  }
-  return raw.replace(/^---\n/, `---\nid: ${id}\n`);
+  const lines = m[1].split('\n');
+  const at = lines.findIndex((l) => isKey(l, 'id'));
+  // parseNote takes the last of a repeated key, so any further `id:` line has to go
+  const next =
+    at === -1
+      ? [`id: ${id}`, ...lines]
+      : lines.flatMap((l, i) => (i === at ? `id: ${id}` : isKey(l, 'id') ? [] : l));
+  return `---\n${next.join('\n')}${raw.slice('---\n'.length + m[1].length)}`;
 }
+
+const isKey = (line: string, key: string): boolean =>
+  line.startsWith(key) && /^\s*:/.test(line.slice(key.length));
 
 // Set, replace or remove one managed top-level frontmatter line, leaving every other line
 // byte-for-byte. Continuation lines (indented or `- ` items) under a replaced key go with it,
-// since on their own they'd be invalid YAML. A new key lands right under `id:`, so the text
-// must already carry one.
+// since on their own they'd be invalid YAML. If the key is there more than once, the first line
+// is the one kept, because parseNote reads the last. A new key lands right under `id:`, so the
+// text must already carry one.
 function setManagedLine(raw: string, key: string, value: string | null): string {
   const m = raw.match(FRONTMATTER);
   if (!m) return raw;
   const lines = m[1].split('\n');
-  const isKey = (l: string, k: string) => l.startsWith(k) && /^\s*:/.test(l.slice(k.length));
-  const next = value === null ? [] : [`${key}: ${fmScalar(value)}`];
-  const at = lines.findIndex((l) => isKey(l, key));
-  if (at === -1) {
-    lines.splice(lines.findIndex((l) => isKey(l, 'id')) + 1, 0, ...next);
-  } else {
+  let put = lines.findIndex((l) => isKey(l, key));
+  if (put === -1) put = lines.findIndex((l) => isKey(l, 'id')) + 1;
+  for (let at = lines.length - 1; at >= 0; at--) {
+    if (!isKey(lines[at], key)) continue;
     let end = at + 1;
     while (end < lines.length && /^(\s+\S|-\s)/.test(lines[end])) end++;
-    lines.splice(at, end - at, ...next);
+    lines.splice(at, end - at);
   }
+  if (value !== null) lines.splice(put, 0, `${key}: ${fmScalar(value)}`);
   return `---\n${lines.join('\n')}${raw.slice('---\n'.length + m[1].length)}`;
 }
 

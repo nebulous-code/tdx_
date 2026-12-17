@@ -13,12 +13,7 @@ import { after, test } from 'node:test';
 
 import { applyMigrations, openDatabase } from '../src/db.js';
 import { Rec } from '../src/rec.js';
-import {
-  extractLinks,
-  injectFrontmatterId,
-  parseNote,
-  serializeNote,
-} from '../src/services/markdown.js';
+import { extractLinks, parseNote, serializeNote } from '../src/services/markdown.js';
 import { completeTask } from '../src/services/recurrence.js';
 import { freezeClock } from './support/clock.js';
 
@@ -255,16 +250,6 @@ test('serializeNote: extra frontmatter incl. a value needing quoting', () => {
   assert.ok(out.includes('plain: simple')); // unquoted scalar
   assert.ok(out.includes('tricky: "a: b"')); // colon forces quoting
   assert.ok(out.includes('q: "say \\"hi\\""')); // inner quotes escaped
-});
-
-test('injectFrontmatterId: present vs absent', () => {
-  // absent -> prepend a new block
-  assert.equal(injectFrontmatterId('body only', 'newid'), '---\nid: newid\n---\n\nbody only');
-  // present -> insert id after the opening fence, body preserved
-  assert.equal(
-    injectFrontmatterId('---\ntitle: T\n---\nbody', 'newid'),
-    '---\nid: newid\ntitle: T\n---\nbody',
-  );
 });
 
 test('extractLinks: typed, aliased, wiki, heading, alias, dedupe', () => {

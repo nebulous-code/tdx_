@@ -112,8 +112,9 @@ window.NoteDetail = {
       const t = this.f.title.trim(); if (!t) return;
       if (this._saving) return;   // a second Enter would carry the old hash and look like a conflict
       this._saving = true;
+      const o = JSON.parse(this._orig);
       const n = await this.store.saveNote({
-        id: this.f.id, title: t, body: this.f.body, bodyHash: this.f.bodyHash,
+        was: { ...o, reviewAt: o.reviewAt || null }, id: this.f.id, title: t, body: this.f.body, bodyHash: this.f.bodyHash,
         folderId: this.f.folderId || null, reviewAt: this.f.reviewAt || null, labels: [...this.f.labels],
       });
       this._saving = false;

@@ -143,6 +143,19 @@ test('commitVault: size threshold unstages an over-size file (Feature C)', async
   assert.ok(!tracked.includes('owner1/big.md')); // over the 10-byte cap → never committed
 });
 
+test('commitVault: an over-size file with nothing else changed is a clean run, not a failure', async () => {
+  const vaultDir = mkTmp('tdx-vault-');
+  const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');
+  const ignoreRules = { globs: [], maxBytes: 10 };
+  const opts = { vaultDir, gitDir, committer, reason: 'test', now: 't', ignoreRules };
+  fs.writeFileSync(path.join(vaultDir, 'small.md'), 'hi');
+  await commitVault(opts);
+  fs.writeFileSync(path.join(vaultDir, 'big.png'), 'x'.repeat(100)); // never tracked
+  assert.deepEqual(await commitVault(opts), { committed: false, changed: 0 });
+  fs.writeFileSync(path.join(vaultDir, 'small.md'), 'x'.repeat(100)); // tracked, then outgrew it
+  assert.deepEqual(await commitVault(opts), { committed: false, changed: 0 });
+});
+
 test('commitVault: user ignore globs exclude matching files (Feature C)', async () => {
   const vaultDir = mkTmp('tdx-vault-');
   const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');

@@ -263,11 +263,15 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       const owner = request.user!.id;
       const ifMatch = request.headers['if-match'];
       try {
-        if ((request.query as { overwrite?: boolean }).overwrite && app.vaultGit.enabled()) {
+        if ((request.query as { overwrite?: boolean }).overwrite) {
           const current = await getNote(app.db, owner, id);
           if (!current) return reply.code(404).send({ error: 'not found' });
           checkIfMatch(ifMatch, current.bodyHash); // stale again → ask again, no snapshot
-          if (!(await app.vaultGit.snapshotNow('before overwrite')))
+          // a note history doesn't keep was offered as one that can't be recovered
+          if (
+            (await app.vaultGit.keeps(owner, current.path)) &&
+            !(await app.vaultGit.snapshotNow('before overwrite'))
+          )
             return reply
               .code(500)
               .send({ error: 'the other version could not be saved to history; nothing changed' });
@@ -286,9 +290,8 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
         if (!(err instanceof PreconditionFailed)) throw err;
         const current = await getNote(app.db, owner, id);
         if (!current) return reply.code(404).send({ error: 'not found' });
-        return reply
-          .code(412)
-          .send({ error: 'stale', current, historyEnabled: app.vaultGit.enabled() });
+        const historyEnabled = await app.vaultGit.keeps(owner, current.path);
+        return reply.code(412).send({ error: 'stale', current, historyEnabled });
       }
     },
   );
