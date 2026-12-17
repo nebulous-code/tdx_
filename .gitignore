@@ -28,6 +28,9 @@ server/playwright-report/
 server/.playwright/
 server/blob-report/
 
+# scratch file for commands and text to copy
+temp.md
+
 # os / editor
 .DS_Store
 *.swp

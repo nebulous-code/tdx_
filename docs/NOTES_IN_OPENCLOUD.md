@@ -1,6 +1,6 @@
 # Notes shared with OpenCloud
 
-Status: design, settled 2026-12-12 and updated 2026-12-16. Nothing is built yet.
+Status: the design was settled 2026-12-12 and updated 2026-12-16. Everything under "Before the switch" is built; nothing under "After the switch" is.
 
 ## Goal
 
