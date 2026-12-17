@@ -243,6 +243,49 @@ test('folder reparent moves it under the new parent', async () => {
   assert.ok(fs.existsSync(vp('Parent/Child')));
 });
 
+// the browser sends every field on every save, and validation turns a null parentId into ''
+test('saving a top-level folder with parentId: null leaves its directory alone', async () => {
+  fs.mkdirSync(vp('Scanned'), { recursive: true });
+  await j('POST', '/api/notes/sync', {});
+  const row = () =>
+    ctx.db
+      .selectFrom('folders')
+      .select(['id', 'path', 'parent_id'])
+      .where('owner_id', '=', ownerId)
+      .where('path', 'like', 'Scanned%')
+      .execute();
+  const before = await row();
+  assert.deepEqual([before.length, before[0].parent_id], [1, null]);
+  for (let i = 0; i < 2; i++) {
+    const r = await j('PUT', `/api/folders/${before[0].id}`, {
+      name: 'Scanned',
+      parentId: null,
+      collapsed: true,
+    });
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(await row(), before);
+    assert.ok(fs.existsSync(vp('Scanned')));
+    assert.ok(!fs.existsSync(vp('Scanned 2')));
+    await j('POST', '/api/notes/sync', {});
+  }
+});
+
+test('creating with parentId: null stores no parent, and null moves a folder to the top', async () => {
+  const made = (await j('POST', '/api/folders', { name: 'Outer', parentId: null })).json();
+  assert.equal(made.parentId, null);
+  const child = (await j('POST', '/api/folders', { name: 'Mover', parentId: made.id })).json();
+  const moved = (await j('PUT', `/api/folders/${child.id}`, { parentId: null })).json();
+  assert.deepEqual([moved.path, moved.parentId], ['Mover', null]);
+});
+
+test('a folder whose directory got a number keeps it when saved again', async () => {
+  await j('POST', '/api/folders', { name: 'Twin' });
+  const second = (await j('POST', '/api/folders', { name: 'Twin' })).json();
+  assert.equal(second.path, 'Twin 2');
+  const saved = (await j('PUT', `/api/folders/${second.id}`, { name: 'Twin' })).json();
+  assert.equal(saved.path, 'Twin 2');
+});
+
 test('folder 404 (missing) + 412 (stale If-Match)', async () => {
   assert.equal((await j('GET', '/api/folders/nope')).statusCode, 404);
   assert.equal((await j('DELETE', '/api/folders/nope')).statusCode, 404);

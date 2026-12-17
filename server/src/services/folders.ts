@@ -50,12 +50,13 @@ function writeMarker(owner: string, relDir: string, m: Marker): void {
   fs.writeFileSync(abs(owner, path.join(relDir, MARKER)), `${JSON.stringify(m, null, 2)}\n`);
 }
 
-// first free dir segment under a parent (Name, Name 2, …) — avoids dir collisions
-function uniqueSeg(owner: string, baseRel: string, seg: string): string {
+// first free dir segment under a parent (Name, Name 2, …) — avoids dir collisions. `keep` is the
+// folder's own current path, which never counts as one (as in uniqueFile in notes.ts)
+function uniqueSeg(owner: string, baseRel: string, seg: string, keep?: string): string {
   for (let n = 1; ; n++) {
     const cand = n === 1 ? seg : `${seg} ${n}`;
     const rel = baseRel ? path.join(baseRel, cand) : cand;
-    if (!fs.existsSync(abs(owner, rel))) return cand;
+    if (rel === keep || !fs.existsSync(abs(owner, rel))) return cand;
   }
 }
 
@@ -172,7 +173,7 @@ async function createFolderUnlocked(db: DB, owner: string, input: FolderCreateIn
     .values({
       id,
       owner_id: owner,
-      parent_id: input.parentId ?? null,
+      parent_id: input.parentId || null, // validation turns null into ''
       name: input.name,
       path: relDir,
       color,
@@ -243,23 +244,24 @@ async function updateFolderUnlocked(
 
   // a name or parent change relocates the dir on disk + re-paths the subtree
   const renaming = patch.name !== undefined && sanitizeSeg(patch.name) !== path.basename(row.path);
-  const reparenting = patch.parentId !== undefined && (patch.parentId ?? null) !== row.parent_id;
+  // validation turns a null parentId into '', and older rows can hold one: both mean top level
+  const parentId = (patch.parentId !== undefined ? patch.parentId : row.parent_id) || null;
+  const reparenting = parentId !== (row.parent_id || null);
   let newPath = row.path;
   if (renaming || reparenting) {
     let baseRel = '';
-    const parentId = patch.parentId !== undefined ? patch.parentId : row.parent_id;
     if (parentId) {
       const parent = await currentFolder(db, owner, parentId);
       baseRel = parent?.path ?? '';
     }
-    const seg = uniqueSeg(owner, baseRel, sanitizeSeg(patch.name ?? row.name));
+    const seg = uniqueSeg(owner, baseRel, sanitizeSeg(patch.name ?? row.name), row.path);
     newPath = baseRel ? path.join(baseRel, seg) : seg;
     await moveSubtreePaths(db, owner, row.path, newPath);
   }
 
   const set: Updateable<FoldersTable> = { updated_at: new Date().toISOString(), path: newPath };
   if (patch.name !== undefined) set.name = patch.name;
-  if (patch.parentId !== undefined) set.parent_id = patch.parentId;
+  if (patch.parentId !== undefined) set.parent_id = parentId;
   if (patch.color !== undefined) set.color = patch.color;
   if (patch.glyph !== undefined) set.glyph = patch.glyph;
   if (patch.collapsed !== undefined) set.collapsed = patch.collapsed ? 1 : 0;
