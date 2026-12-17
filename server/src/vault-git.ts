@@ -34,7 +34,19 @@ const execFileP = promisify(execFile);
 // editor/OS cruft we never want in the snapshot. Written to <gitDir>/info/exclude —
 // repo-local, so no .gitignore lands in the user's vault. User globs (Feature C) are
 // appended to this fixed base.
-const IGNORE = ['.obsidian/', '.DS_Store', '*.tmp', '*.swp', 'Thumbs.db'];
+const IGNORE = [
+  '.obsidian/',
+  '.DS_Store',
+  '*.tmp',
+  '*.swp',
+  'Thumbs.db',
+  // the OpenCloud sync client's own files, for a vault that is a synced space: its log, its
+  // folder, its database (with -wal/-shm), and downloads still under way (`.Note.md.~1a2b3c`)
+  '.OpenCloudSync.log*',
+  '.space/',
+  '.sync_journal.db*',
+  '.*.~[0-9a-f]*',
+];
 
 const DEBOUNCE_MS = 5000;
 
@@ -82,8 +94,8 @@ function readIgnoreRules(sqlite: Sqlite): IgnoreRules {
   return { globs: [], maxBytes: null };
 }
 
-// Repo-local ignore = fixed cruft + user globs. `commitVault` seeds it only at init, so
-// a rules change must actively rewrite it (see VaultGit.writeExclude).
+// Repo-local ignore = fixed cruft + user globs. `commitVault` rewrites it before every
+// snapshot, so a repo made by an older version gets rules added to IGNORE since.
 export function writeExcludeFile(gitDir: string, rules: IgnoreRules): void {
   fs.mkdirSync(path.join(gitDir, 'info'), { recursive: true });
   fs.writeFileSync(
@@ -140,11 +152,10 @@ export async function commitVault(opts: {
   const { vaultDir, gitDir, committer, reason, now } = opts;
   const rules = opts.ignoreRules ?? { globs: [], maxBytes: null };
 
-  // 1. init once (a repo has a HEAD file). Seed the repo-local ignore at init.
-  if (!fs.existsSync(path.join(gitDir, 'HEAD'))) {
+  // 1. init once (a repo has a HEAD file), then bring the repo-local ignore up to date
+  if (!fs.existsSync(path.join(gitDir, 'HEAD')))
     await runGit(['init', '--quiet'], gitDir, vaultDir);
-    writeExcludeFile(gitDir, rules);
-  }
+  writeExcludeFile(gitDir, rules);
 
   // 2. stage the whole tree
   await runGit(['add', '-A'], gitDir, vaultDir);

@@ -48,7 +48,7 @@ Deletion is **archive by default** — recoverable. Archive is the existing soft
 
 ## Feature C — configurable ignore rules
 
-The substrate ships a fixed ignore (tool/OS cruft only, written to `<gitDir>/info/exclude` at init: `.obsidian/`, `.DS_Store`, `*.tmp`, `*.swp`, `Thumbs.db`). Later, let a power user configure what the backup ignores — exclude a scratch folder, skip files over a size threshold — to keep history lean **proactively** rather than reaching for permanent-delete after bloat is committed. Rules are globs and/or a size threshold. This config lives on the **same Notes settings tab** (account screen) as the archive review. The UI must **preview what a rule would exclude** before it takes effect, because a bad ignore that silently drops real notes is worse than no config.
+The substrate ships a fixed ignore (tool/OS cruft only, written to `<gitDir>/info/exclude` before every snapshot: `.obsidian/`, `.DS_Store`, `*.tmp`, `*.swp`, `Thumbs.db`, and the OpenCloud sync client's own files). Later, let a power user configure what the backup ignores — exclude a scratch folder, skip files over a size threshold — to keep history lean **proactively** rather than reaching for permanent-delete after bloat is committed. Rules are globs and/or a size threshold. This config lives on the **same Notes settings tab** (account screen) as the archive review. The UI must **preview what a rule would exclude** before it takes effect, because a bad ignore that silently drops real notes is worse than no config.
 
 ## Non-goals
 

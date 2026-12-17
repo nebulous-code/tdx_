@@ -112,7 +112,11 @@ The hash rather than the modified time, because the sync client can touch a file
 
 ## Change 3. Version history ignores the sync client's files
 
-The scanner already skips dot-files and dot-folders, but the vault's git snapshot only ignores `.obsidian/`, `.DS_Store`, `*.tmp`, `*.swp` and `Thumbs.db`. In a synced space it would commit the sync client's `.OpenCloudSync.log`, `.space/` and `.sync_journal.db` (its database, rewritten by the sync) with every snapshot. These go in the ignore rules from the Notes settings tab (the existing user globs, no code), and the built-in list gains `.OpenCloudSync.log*`, `.space/` and `.sync_journal.db*` so a fresh install gets them too.
+The scanner already skips dot-files and dot-folders, but the vault's git snapshot doesn't. In a synced space it would commit the sync client's `.OpenCloudSync.log`, `.space/` and `.sync_journal.db` (its database, rewritten by the sync) with every snapshot. The built-in ignore list covers them with `.OpenCloudSync.log*`, `.space/` and `.sync_journal.db*`.
+
+It also covers `.*.~[0-9a-f]*`, the hidden files the client downloads into before renaming them to the real name (`.Note.md.~1a2b3c`, checked 2026-12-16 in the client's source). Without it, a snapshot taken during a sync could keep half a file in history.
+
+The list is written into the history repository before every snapshot rather than only when the repository is created, so an existing one gets new built-in rules without anything being added in the Notes settings tab.
 
 Version history covers everything else in the space, including files that aren't markdown (decided 2026-12-12: the whole space is wanted in history).
 
