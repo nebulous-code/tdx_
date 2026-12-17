@@ -28,6 +28,7 @@ import {
 } from '../schemas.js';
 import { PreconditionFailed, checkIfMatch, etag } from '../services/concurrency.js';
 import {
+  EmptyVaultError,
   createNote,
   deleteNote,
   getNote,
@@ -46,6 +47,7 @@ import {
   readIgnoreRulesForOwner,
   writeIgnoreRules,
 } from '../services/vault-settings.js';
+import { autoScan } from '../vault-scan.js';
 import { denyAccess } from './_access.js';
 
 export default async function noteRoutes(app: FastifyInstance): Promise<void> {
@@ -89,7 +91,7 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
   );
 
   // reconcile the DB shadow with the vault (external nvim/Obsidian edits): the
-  // sync button / window-focus / nightly trigger. incremental (default) | full.
+  // sync button, and window focus (auto). incremental (default) | full.
   app.post(
     '/api/notes/sync',
     {
@@ -99,14 +101,25 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
         description:
           'Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). ' +
           '`mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. ' +
+          '`auto=true` is for scans that start on their own: a note with no id is left alone until ' +
+          'its file has gone 15 minutes without a change, and if every note has disappeared the ' +
+          'response is **409** and nothing is archived. ' +
           'Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.',
         tags: ['Notes'],
         querystring: NoteSyncQuerySchema,
-        response: { 200: NoteSyncResponseSchema },
+        response: { 200: NoteSyncResponseSchema, 409: ErrorSchema },
       },
     },
-    async (request) => {
-      const { mode } = request.query as { mode?: 'incremental' | 'full' };
+    async (request, reply) => {
+      const { mode, auto } = request.query as { mode?: 'incremental' | 'full'; auto?: boolean };
+      if (auto) {
+        try {
+          return await autoScan(app.db, app.vaultGit, request.user!.id);
+        } catch (err) {
+          if (err instanceof EmptyVaultError) return reply.code(409).send({ error: err.message });
+          throw err;
+        }
+      }
       const summary = await scanVault(app.db, request.user!.id, mode ?? 'incremental');
       app.vaultGit.scheduleSnapshot(); // capture externally-edited files just reconciled
       return summary;

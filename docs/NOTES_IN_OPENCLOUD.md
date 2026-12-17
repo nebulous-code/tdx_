@@ -126,6 +126,12 @@ tdx scans on the server every 5 minutes and when its window gets focus, as well 
 
 The scan writes an `id:` into any note without one. For a note just started on another device, that edit could land while it's still being typed, and make a conflict on its own. So automatic scans skip a note that has no id until its file has gone 15 minutes without a change, and the sync button gives it one straight away (decided 2026-12-16). Until then the note isn't listed in tdx, since the id is what it's listed by. Notes that already have an id are scanned as today.
 
+Automatic scans are quiet (decided 2026-12-16). The notes list refreshes in place, and a note that's open is never touched: if its file changed, the next save asks. A message appears only for a skipped copy that hasn't been reported before, or when the scan starts failing. While tdx stays in view it also scans every 5 minutes itself, because the server's scan can't refresh a list that's already on the screen.
+
+**An empty notes folder is not a deletion.** If an automatic scan finds no notes at all where there were some, it reports a failure and changes nothing. Otherwise a folder that isn't mounted, or a space being downloaded again, would archive every note within 5 minutes. The sync button still takes an empty folder at its word.
+
+**Scans and changes take turns.** Scans, note saves and folder changes run one at a time for each user. A scan that starts on its own can land in the middle of a save or a new folder, which could put a note in the search index twice or make creating the folder fail.
+
 ## Change 5. The scan copes with files and folders changed outside tdx
 
 Each of these was reproduced on 2026-12-16 with throwaway files.

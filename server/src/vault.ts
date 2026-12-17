@@ -28,6 +28,25 @@ export function vaultRoot(owner: string): string {
   return dir;
 }
 
+// Everything that changes an owner's vault (a scan, a note or folder write) runs one at a time.
+// Each is several steps over a file and its rows, and scans start on their own: one landing
+// between another's steps could index a note twice, or claim a folder being created.
+// Not re-entrant: a locked function must not call another locked one.
+const queues = new Map<string, Promise<unknown>>();
+export function withVaultLock<T>(owner: string, fn: () => Promise<T>): Promise<T> {
+  const run = (queues.get(owner) ?? Promise.resolve()).then(fn);
+  queues.set(
+    owner,
+    run.catch(() => undefined), // a failure must not block whatever is next
+  );
+  return run;
+}
+export function vaultLocked<D, A extends unknown[], R>(
+  fn: (db: D, owner: string, ...args: A) => Promise<R>,
+): (db: D, owner: string, ...args: A) => Promise<R> {
+  return (db, owner, ...args) => withVaultLock(owner, () => fn(db, owner, ...args));
+}
+
 // absolute path for an owner-relative note path, asserted to stay within the owner's root
 export function abs(owner: string, relPath: string): string {
   const root = vaultRoot(owner);

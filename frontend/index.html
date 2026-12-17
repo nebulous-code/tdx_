@@ -1320,6 +1320,7 @@ const app = createApp({
           const top = this.store.savedQueries[0];
           if(top) this.store.openQueryView(top, 'tasks');   // boot: explicitly the Tasks app (a.7)
           this.routeFromHash();   // honor the URL on load/refresh (#/events, #/notes)
+          this.autoSync();   // pick up edits made outside tdx while it was closed
           return;
         }
         this.store.toast('load failed ('+res.status+') — read only');
@@ -1336,6 +1337,40 @@ const app = createApp({
         if(res.status===401){ this.handleAuthExpired(); return; }
         if(res.ok){ this.applyState(await res.json()); }
       }catch(e){ this.store.toast('offline — could not refresh'); }
+    },
+    // A scan nobody asked for, so it's quiet: the notes list refreshes, an open note is never
+    // touched, and it speaks up only for a copy not reported before or when it starts failing.
+    // No network and an expired session are left for the next real action to report.
+    async autoSync(){
+      // coming back to the window fires both focus and visibilitychange
+      if(!this.loaded || document.visibilityState==='hidden' || this._autoBusy || Date.now()-(this._autoAt||0) < 1000) return;
+      this._autoBusy = true;
+      try{
+        const r = await fetch('/api/notes/sync?auto=true', { method:'POST', credentials:'include' });
+        if(r.ok){
+          this._autoFailed = false;
+          const s = await r.json();
+          const fresh = this.newCopies(s.copies);
+          if(fresh.length) this.store.toast(this.store.copiesMsg(fresh), { duration: 8000 });
+          if(this.store.view.kind==='notes') this.store.notesRev++;        // the list reloads itself
+          else if(s.updated || s.tombstoned) await this.store.fetchNotes();   // names for [[links]]
+        } else if((r.status===409 || r.status===500) && !this._autoFailed){
+          this._autoFailed = true;   // once, not on every focus until it's fixed
+          const why = r.status===409 ? (await r.json()).error : 'server error';
+          this.store.toast('automatic notes scan failed: '+why, { duration: 8000 });
+        }
+      }catch(e){ /* offline */ }
+      this._autoBusy = false; this._autoAt = Date.now();
+    },
+    // The copies this browser hasn't been told about yet. The current ones are remembered, so a
+    // copy that's still there isn't announced on every visit.
+    newCopies(copies){
+      const key = 'tdx.seenCopies.'+this.store.currentUser.id;
+      let seen = [];
+      try{ seen = JSON.parse(localStorage.getItem(key)) || []; }catch(e){ /* none, or storage is off */ }
+      const fresh = copies.filter(c=>!seen.includes(c.path));
+      try{ localStorage.setItem(key, JSON.stringify(copies.map(c=>c.path))); }catch(e){ /* storage is off */ }
+      return fresh;
     },
     // ---- auth / session lifecycle ----
     async checkSession(){
@@ -1583,9 +1618,14 @@ const app = createApp({
       try{
         const r = await fetch('/api/notes/sync', { method:'POST', credentials:'include' });
         if(r.status===401){ this.handleAuthExpired(); return null; }
-        if(r.ok) return await r.json();
+        if(r.ok){ const s = await r.json(); this.newCopies(s.copies); return s; }   // its toast names them all
       }catch(e){ this.store.toast('offline — sync failed'); }
       return null;
+    };
+    // "2 copies skipped: a.md, b.md" — files that share a note's id and were left alone
+    this.store.copiesMsg = (copies) => {
+      const more = copies.length>3 ? ' +'+(copies.length-3)+' more' : '';
+      return copies.length+(copies.length===1 ? ' copy' : ' copies')+' skipped: '+copies.slice(0,3).map(c=>c.path).join(', ')+more;
     };
     // open a note from anywhere (e.g. a link chip on a task/event): switch to the
     // notes app and tell it which note to open (NotesView consumes pendingNoteId)
@@ -1666,7 +1706,12 @@ const app = createApp({
     this._beforeUnload=(e)=>{ if(this.store.isAnyDirty && this.store.isAnyDirty()){ e.preventDefault(); e.returnValue=''; } };
     window.addEventListener('beforeunload', this._beforeUnload);
     window.addEventListener('pagehide', this._flush);
-    this._onVis=()=>{ if(document.visibilityState==='hidden') this._flush(); };
+    this._onVis=()=>{ if(document.visibilityState==='hidden') this._flush(); else this.autoSync(); };
+    // scan the vault when the window gets focus, and every 5 minutes while it's in view (the
+    // server scans on its own timer, but this window would go on showing the old list)
+    this._onFocus=()=>this.autoSync();
+    window.addEventListener('focus', this._onFocus);
+    this._autoTimer=setInterval(this._onFocus, 5*60*1000);
     document.addEventListener('visibilitychange', this._onVis);
     // Mobile nav swipe (t_681): a mostly-horizontal swipe drills through the nav layers.
     // Right-swipe opens the next layer (nothing → app nav → deep nav); left-swipe closes
@@ -1711,6 +1756,8 @@ const app = createApp({
     window.removeEventListener('touchstart', this._onTouchStart);
     window.removeEventListener('touchend', this._onTouchEnd);
     clearInterval(this._timer);
+    clearInterval(this._autoTimer);
+    window.removeEventListener('focus', this._onFocus);
     window.removeEventListener('pagehide', this._flush);
     document.removeEventListener('visibilitychange', this._onVis);
   }

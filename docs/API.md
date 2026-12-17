@@ -302,9 +302,9 @@ Responses: 200
 
 ### `POST /api/notes/sync` — Sync the vault
 
-Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). `mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.
+Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). `mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. `auto=true` is for scans that start on their own: a note with no id is left alone until its file has gone 15 minutes without a change, and if every note has disappeared the response is **409** and nothing is archived. Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.
 
-Responses: 200
+Responses: 200, 409
 
 ### `POST /api/notes/vault/ignore-preview` — Preview vault ignore rules
 

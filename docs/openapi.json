@@ -6986,7 +6986,7 @@
         "tags": [
           "Notes"
         ],
-        "description": "Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). `mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.",
+        "description": "Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). `mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. `auto=true` is for scans that start on their own: a note with no id is left alone until its file has gone 15 minutes without a change, and if every note has disappeared the response is **409** and nothing is archived. Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.",
         "parameters": [
           {
             "schema": {
@@ -7008,6 +7008,15 @@
             "in": "query",
             "name": "mode",
             "required": false
+          },
+          {
+            "schema": {
+              "type": "boolean"
+            },
+            "in": "query",
+            "name": "auto",
+            "required": false,
+            "description": "A scan nobody pressed a button for. Always incremental."
           }
         ],
         "responses": {
@@ -7059,6 +7068,34 @@
                       }
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error response body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Error response body.",
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "description": "Human-readable error message.",
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "The offending input field, on validation errors.",
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "not found"
                 }
               }
             }

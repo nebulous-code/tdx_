@@ -115,7 +115,15 @@ window.NotesView = {
     'draft.body'() { if (this.mode === 'normal') this.$nextTick(this.hydrateQueries); },
     mode(v) { if (v === 'normal') this.$nextTick(this.hydrateQueries); },
     // opened from a link chip on a task/event (store.openNote sets this)
-    'store.notesRev'() { this.store.fetchNotes().then((l) => { this.list = l; }); this.refilter(); },
+    // the list under you changed: reload it, keeping the cursor on the same note
+    async 'store.notesRev'() {
+      const l = await this.store.fetchNotes();
+      if (l !== this.store.noteCache) return;   // the fetch failed (it returns a bare []): keep the list
+      await this.refilter();
+      const at = this.rows[this.listSel];
+      this.list = l;
+      if (at) this.listSel = Math.max(0, this.rows.findIndex((n) => n.id === at.id));
+    },
     'store.pendingNoteId'(id) { if (id) { this.store.pendingNoteId = null; this.open(id); } },
     // switching notebooks in the nav closes the open note and drops you in the new folder's list
     // (t_0666). The "discard unsaved changes?" prompt already fired at the setView layer, so if the
@@ -782,9 +790,7 @@ window.NotesView = {
       if (!s) return;
       await this.load();
       // files that share a note's id are left alone; name them so they aren't silent
-      const c = s.copies || [], more = c.length > 3 ? ` +${c.length - 3} more` : '';
-      const skipped = c.length
-        ? ` · ${c.length} ${c.length === 1 ? 'copy' : 'copies'} skipped: ${c.slice(0, 3).map((x) => x.path).join(', ')}${more}` : '';
+      const c = s.copies || [], skipped = c.length ? ' · ' + this.store.copiesMsg(c) : '';
       this.store.toast(`synced · ${s.updated} updated · ${s.tombstoned} removed${skipped}`, c.length ? { duration: 8000 } : undefined);
     },
   },

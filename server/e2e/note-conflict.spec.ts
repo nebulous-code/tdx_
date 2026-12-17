@@ -173,6 +173,64 @@ test('the popup says whether the other version can be recovered', async ({ page 
   await expect(popup(page)).toContainText("can't be recovered");
 });
 
+test('opening tdx and coming back to it pick up outside changes quietly', async ({ page }) => {
+  let copies: object[] = [];
+  let status = 200;
+  await page.route('**/api/notes/sync?auto=true', async (route) => {
+    const r = await route.fetch();
+    if (status !== 200) return route.fulfill({ status, json: { error: 'the folder is missing' } });
+    return route.fulfill({ response: r, json: { ...(await r.json()), copies } });
+  });
+  const focus = async () => {
+    await page.waitForTimeout(1100); // focus events within a second count as one
+    const done = page.waitForResponse('**/api/notes/sync?auto=true');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await done;
+  };
+  const atBoot = page.waitForResponse('**/api/notes/sync?auto=true');
+  await page.goto('/#/notes');
+  await atBoot;
+  const note = await makeNote(page, 'x'); // made behind the page's back
+  const listed = page.locator('.notes').getByText(note.title);
+  await expect(listed).toBeHidden();
+  await focus();
+  await expect(listed).toBeVisible();
+  await expect(page.getByTestId('toast')).toHaveCount(0);
+
+  // a copy is announced once, even across a reload
+  copies = [{ path: 'Dup copy.md', noteId: 'x', notePath: 'Dup.md' }];
+  await focus();
+  await expect(toast(page, '1 copy skipped: Dup copy.md')).toHaveCount(1);
+  const again = page.waitForResponse('**/api/notes/sync?auto=true');
+  await page.reload();
+  await again;
+  await page.waitForTimeout(300);
+  await expect(toast(page, 'skipped')).toHaveCount(0);
+
+  // so is a failure, until a scan has worked again
+  status = 409;
+  await focus();
+  await expect(toast(page, 'automatic notes scan failed: the folder is missing')).toHaveCount(1);
+  await focus();
+  await expect(toast(page, 'scan failed')).toHaveCount(1);
+});
+
+test('an automatic scan leaves the open note and its unsaved edits alone', async ({ page }) => {
+  const note = await makeNote(page, 'original');
+  await openEditor(page, note.id);
+  await page.keyboard.press('i');
+  const area = page.locator('.note-editor textarea');
+  await area.fill('half typed');
+  await editElsewhere(page, note.id, 'theirs');
+  await page.waitForTimeout(1100);
+  const done = page.waitForResponse('**/api/notes/sync?auto=true');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await done;
+  await page.waitForTimeout(300);
+  await expect(area).toHaveValue('half typed');
+  await expect(area).toBeFocused();
+});
+
 test('sync names the copies it skipped', async ({ page }) => {
   await page.route('**/api/notes/sync', async (route) => {
     const r = await route.fetch();

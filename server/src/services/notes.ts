@@ -12,7 +12,7 @@ import type { DB } from '../db.js';
 import { allocateReadableId, newId } from '../ids.js';
 import { type NoteJson, hashText, rowToNote } from '../schemas.js';
 import type { VaultGit } from '../vault-git.js';
-import { abs, vaultBase, vaultRoot } from '../vault.js';
+import { abs, vaultBase, vaultLocked, vaultRoot, withVaultLock } from '../vault.js';
 import { checkIfMatch } from './concurrency.js';
 import { reconcileFolders } from './folders.js';
 import {
@@ -267,7 +267,7 @@ export async function reconcileFileLinks(
 // ---- scanVault: drive scanFile over the whole vault ------------------------
 // Enumerate *.md, (re)index changed files, then detect deletions → tombstone.
 // `incremental` skips files whose mtime matches the row; `full` rescans all.
-// Triggers (per §4): sync button / window-focus / nightly → incremental.
+// Triggers: the sync button, window focus, and a timer (vault-scan.ts) → incremental.
 function walkMd(root: string): string[] {
   const out: string[] = [];
   const walk = (dir: string) => {
@@ -295,6 +295,29 @@ export interface ScanSummary {
   copies: NoteCopy[]; // files left alone because another file is the note with their id
 }
 
+// null when the file is gone: anything outside tdx can remove one in the middle of a scan
+function mtimeOf(owner: string, relPath: string): Date | null {
+  return fs.statSync(abs(owner, relPath), { throwIfNoEntry: false })?.mtime ?? null;
+}
+
+// How long an automatic scan leaves a new note alone. Giving it an id edits the file, which
+// would collide with someone still typing it in another program or on another device.
+const NEW_NOTE_WAIT_MS = 15 * 60_000;
+
+// No id yet and changed too recently. A time slightly ahead is another device's clock, so it
+// waits too; one further ahead is wrong, and waiting for it to pass could take forever.
+function stillBeingWritten(owner: string, relPath: string): boolean {
+  if (idOnDisk(owner, relPath)) return false;
+  const mtime = mtimeOf(owner, relPath);
+  return !mtime || Math.abs(Date.now() - mtime.getTime()) < NEW_NOTE_WAIT_MS;
+}
+
+export class EmptyVaultError extends Error {
+  constructor() {
+    super('the notes folder is empty or missing');
+  }
+}
+
 function idOnDisk(owner: string, relPath: string): string | null {
   try {
     return parseNote(fs.readFileSync(abs(owner, relPath), 'utf8')).id;
@@ -320,7 +343,7 @@ async function findCopies(db: DB, owner: string, files: string[]): Promise<NoteC
     .where('owner_id', '=', owner)
     .execute();
   const recorded = new Map(rows.map((r) => [r.id, r.path]));
-  const mtime = (f: string) => fs.statSync(abs(owner, f)).mtimeMs;
+  const mtime = (f: string) => mtimeOf(owner, f)?.getTime() ?? 0;
 
   const copies: NoteCopy[] = [];
   for (const [noteId, paths] of byId) {
@@ -334,13 +357,24 @@ async function findCopies(db: DB, owner: string, files: string[]): Promise<NoteC
   return copies;
 }
 
-export async function scanVault(
+// `auto` = nobody asked for this scan (the timer, window focus). It differs in two ways: a note
+// with no id waits (see stillBeingWritten), and a vault that has lost every note is taken for a
+// folder that isn't there right now rather than for a deletion, so nothing is archived.
+export function scanVault(
   db: DB,
   owner: string,
   mode: 'incremental' | 'full' = 'incremental',
+  opts: { auto?: boolean } = {},
 ): Promise<ScanSummary> {
-  const root = vaultRoot(owner);
-  const files = walkMd(root);
+  return withVaultLock(owner, () => scanVaultUnlocked(db, owner, mode, opts.auto ?? false));
+}
+
+async function scanVaultUnlocked(
+  db: DB,
+  owner: string,
+  mode: 'incremental' | 'full',
+  auto: boolean,
+): Promise<ScanSummary> {
   const live = await db
     .selectFrom('notes')
     .select(['path', 'mtime'])
@@ -348,11 +382,13 @@ export async function scanVault(
     .where('tombstoned', '=', 0)
     .execute();
   const byPath = new Map(live.map((r) => [r.path, r.mtime]));
+  const files = walkMd(vaultRoot(owner));
+  if (auto && live.length && !files.length) throw new EmptyVaultError();
 
   const changed = files.filter((relPath) => {
-    if (mode === 'full') return true;
-    const knownMtime = byPath.get(relPath);
-    return !knownMtime || fs.statSync(abs(owner, relPath)).mtime.toISOString() !== knownMtime;
+    const unchanged = mtimeOf(owner, relPath)?.toISOString() === byPath.get(relPath);
+    if (unchanged && mode !== 'full') return false;
+    return !(auto && stillBeingWritten(owner, relPath));
   });
   const copies = await findCopies(db, owner, changed);
   const isCopy = new Set(copies.map((c) => c.path));
@@ -360,8 +396,8 @@ export async function scanVault(
   let updated = 0;
   for (const relPath of changed) {
     if (isCopy.has(relPath)) continue;
-    await scanFile(db, owner, relPath); // resolves moves (upsert by frontmatter id)
-    updated++;
+    // resolves moves (upsert by frontmatter id); null = the file went away since the walk
+    if (await scanFile(db, owner, relPath)) updated++;
   }
 
   // deletion detection — runs AFTER scanning so a move (path rewrite) isn't misread
@@ -426,7 +462,7 @@ async function folderBaseRel(db: DB, owner: string, folderId?: string | null): P
   return f?.path ?? '';
 }
 
-export async function createNote(
+async function createNoteUnlocked(
   db: DB,
   owner: string,
   input: {
@@ -451,12 +487,13 @@ export async function createNote(
   }
   return note;
 }
+export const createNote = vaultLocked(createNoteUnlocked);
 
 // Editing the title renames the file on disk (identity is the frontmatter id, so
 // links survive). Only the body and the managed `id:`/`review:` lines are rewritten; the rest
 // of the file stays exactly as written. `ifMatch` is the bodyHash the caller read: if the body
 // on disk is no longer that, throws PreconditionFailed and writes nothing.
-export async function updateNote(
+async function updateNoteUnlocked(
   db: DB,
   owner: string,
   id: string,
@@ -499,8 +536,9 @@ export async function updateNote(
   }
   return note;
 }
+export const updateNote = vaultLocked(updateNoteUnlocked);
 
-export async function deleteNote(db: DB, owner: string, id: string): Promise<boolean> {
+async function deleteNoteUnlocked(db: DB, owner: string, id: string): Promise<boolean> {
   const row = await db
     .selectFrom('notes')
     .selectAll()
@@ -526,6 +564,7 @@ export async function deleteNote(db: DB, owner: string, id: string): Promise<boo
     .execute();
   return true;
 }
+export const deleteNote = vaultLocked(deleteNoteUnlocked);
 
 // ---- version control (docs/VAULT_VERSION_CONTROL.md) -----------------------
 
@@ -563,9 +602,11 @@ export async function restoreNoteVersion(
   if (!row) return null;
   const text = await vaultGit.versionText(owner, row.path, ref);
   const absPath = abs(owner, row.path);
-  fs.mkdirSync(path.dirname(absPath), { recursive: true }); // folder may be gone if the note was archived
-  fs.writeFileSync(absPath, setFrontmatterId(text, id));
-  await scanFile(db, owner, row.path);
+  await withVaultLock(owner, async () => {
+    fs.mkdirSync(path.dirname(absPath), { recursive: true }); // folder may be gone if the note was archived
+    fs.writeFileSync(absPath, setFrontmatterId(text, id));
+    await scanFile(db, owner, row.path);
+  });
   vaultGit.scheduleSnapshot();
   return getNote(db, owner, id);
 }

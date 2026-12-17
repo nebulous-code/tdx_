@@ -11,7 +11,7 @@ import type { DB, FoldersTable } from '../db.js';
 import { DEFAULT_GLYPH, coerceGlyph } from '../glyphs.js'; // a.9 — the picker is the source of truth
 import { allocateReadableId, newId } from '../ids.js';
 import { rowToFolder } from '../schemas.js';
-import { abs, vaultRoot } from '../vault.js';
+import { abs, vaultLocked, vaultRoot } from '../vault.js';
 import { checkIfMatch } from './concurrency.js';
 
 const MARKER = '.tdx-folder.json';
@@ -82,7 +82,7 @@ export interface FolderPatch {
   position?: number;
 }
 
-export async function createFolder(db: DB, owner: string, input: FolderCreateInput) {
+async function createFolderUnlocked(db: DB, owner: string, input: FolderCreateInput) {
   vaultRoot(owner);
   const id = input.id ?? newId();
   const now = new Date().toISOString();
@@ -126,6 +126,7 @@ export async function createFolder(db: DB, owner: string, input: FolderCreateInp
     .execute();
   return (await getFolder(db, owner, id))!;
 }
+export const createFolder = vaultLocked(createFolderUnlocked);
 
 // Move a folder's dir from oldRel → newRel on disk and re-prefix every descendant
 // folder + note path in the DB (the dir move already relocated the files).
@@ -164,7 +165,7 @@ async function moveSubtreePaths(db: DB, owner: string, oldRel: string, newRel: s
   }
 }
 
-export async function updateFolder(
+async function updateFolderUnlocked(
   db: DB,
   owner: string,
   id: string,
@@ -220,10 +221,11 @@ export async function updateFolder(
   writeMarker(owner, fresh.path, { id, color: fresh.color, glyph: fresh.glyph });
   return fresh;
 }
+export const updateFolder = vaultLocked(updateFolderUnlocked);
 
 // Delete an EMPTY folder (no subfolders, no notes) — removes the dir + marker + row.
 // Returns 'not-empty' if it still holds notes/subfolders (caller → 409).
-export async function deleteFolder(
+async function deleteFolderUnlocked(
   db: DB,
   owner: string,
   id: string,
@@ -257,6 +259,7 @@ export async function deleteFolder(
   await db.deleteFrom('folders').where('id', '=', id).where('owner_id', '=', owner).execute();
   return true;
 }
+export const deleteFolder = vaultLocked(deleteFolderUnlocked);
 
 // Reconcile folder ROWS from the vault dirs: ensure every dir has a row (using its
 // marker id, or minting one), and set each note's folder_id from its path's dir.

@@ -697,6 +697,9 @@ export const NoteSearchQuerySchema = Type.Object({ q: Type.String() });
 export const NoteSearchResponseSchema = Type.Array(NoteSearchHitSchema);
 export const NoteSyncQuerySchema = Type.Object({
   mode: Type.Optional(Type.Union([Type.Literal('incremental'), Type.Literal('full')])),
+  auto: Type.Optional(
+    Type.Boolean({ description: 'A scan nobody pressed a button for. Always incremental.' }),
+  ),
 });
 export const NoteSyncResponseSchema = Type.Object({
   scanned: Type.Integer(),
