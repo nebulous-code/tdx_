@@ -29,7 +29,7 @@ DST="$SNAPDIR/${NAME}.db"
 [[ -e "$DST" ]] && echo "(overwriting existing snapshot '$NAME')"
 
 # Online backup: consistent even with the dev server mid-write (reads through the WAL).
-python3 - "$SRC" "$DST" <<'PY'
+uv run --no-project python3 - "$SRC" "$DST" <<'PY'
 import sqlite3, sys
 src, dst = sys.argv[1], sys.argv[2]
 s = sqlite3.connect(f"file:{src}?mode=ro", uri=True)

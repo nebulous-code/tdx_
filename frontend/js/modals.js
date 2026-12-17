@@ -289,8 +289,14 @@ window.FolderModal = {
         this.store.openFolderView(f);
         this.store.toast('▣ folder created');
       } else {
-        const f=this.model.folder; f.name=nm; f.color=this.color; f.glyph=this.glyph;
-        this.store.reparentFolder(f, this.parentId);
+        // a scan can have replaced the folder list since this opened: edit the folder that's in it
+        // now, and only what was changed here, or a rename made outside tdx would be undone
+        const f=this.store.folderById(this.model.folder.id), o=this._orig;
+        if(!f){ this.store.toast('not saved — that folder is gone'); this.$emit('close'); return; }
+        if(nm!==o.name) f.name=nm;
+        if(this.color!==o.color) f.color=this.color;
+        if(this.glyph!==o.glyph) f.glyph=this.glyph;
+        if(this.parentId!==o.parentId) this.store.reparentFolder(f, this.parentId);
         this.store.toast('✓ folder saved');
       }
       this.$emit('close');

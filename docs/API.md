@@ -248,9 +248,9 @@ Responses: 200, 403, 404
 
 ### `PUT /api/notes/{id}` — Update a note
 
-Partial update (rewrites the `.md` file). Requires **write** scope.
+Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you read as `If-Match`: if the file on disk has a different body by now, nothing is written and the response is **412** with the note as it is on disk under `current`. To replace that version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to version history first.
 
-Responses: 200, 403, 404
+Responses: 200, 403, 404, 412, 500
 
 ### `DELETE /api/notes/{id}` — Delete a note
 
@@ -302,9 +302,9 @@ Responses: 200
 
 ### `POST /api/notes/sync` — Sync the vault
 
-Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). `mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.
+Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). `mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. `auto=true` is for scans that start on their own: a note with no id is left alone until its file has gone 15 minutes without a change, and if every note has disappeared the response is **409** and nothing is archived. Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.
 
-Responses: 200
+Responses: 200, 409
 
 ### `POST /api/notes/vault/ignore-preview` — Preview vault ignore rules
 

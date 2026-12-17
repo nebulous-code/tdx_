@@ -3,6 +3,7 @@
 // ONE place SQLite 0/1 ints become booleans and JSON-TEXT columns are parsed,
 // so a raw int / unparsed JSON never leaks to a client.
 
+import { createHash } from 'node:crypto';
 import { Type } from '@fastify/type-provider-typebox';
 import type {
   CalendarsTable,
@@ -614,6 +615,9 @@ export const NoteSchema = Type.Object(
     folderId: NStr(),
     title: Type.String(),
     body: Type.String(), // read from disk, not stored in the DB
+    bodyHash: Type.String({
+      description: 'Hash of `body`. Send it back as `If-Match` when saving to detect a newer file.',
+    }),
     reviewAt: NStr(),
     labels: Type.Array(Type.String()),
     createdAt: Type.String(),
@@ -657,6 +661,21 @@ export const NoteUpdateSchema = Type.Partial(
     labels: Type.Array(Type.String()),
   }),
 );
+export const NoteUpdateQuerySchema = Type.Object({
+  overwrite: Type.Optional(
+    Type.Boolean({
+      description:
+        'The user chose to replace a newer version: save the file on disk to version history first.',
+    }),
+  ),
+});
+export const NoteStaleSchema = Type.Object({
+  error: Type.String(),
+  current: NoteSchema, // the note as it is on disk now
+  historyEnabled: Type.Boolean({
+    description: 'Whether an overwritten version would stay recoverable from version history.',
+  }),
+});
 export const NoteListItemSchema = Type.Object({
   id: Type.String(),
   path: Type.String(),
@@ -678,11 +697,26 @@ export const NoteSearchQuerySchema = Type.Object({ q: Type.String() });
 export const NoteSearchResponseSchema = Type.Array(NoteSearchHitSchema);
 export const NoteSyncQuerySchema = Type.Object({
   mode: Type.Optional(Type.Union([Type.Literal('incremental'), Type.Literal('full')])),
+  auto: Type.Optional(
+    Type.Boolean({ description: 'A scan nobody pressed a button for. Always incremental.' }),
+  ),
 });
 export const NoteSyncResponseSchema = Type.Object({
   scanned: Type.Integer(),
   updated: Type.Integer(),
   tombstoned: Type.Integer(),
+  copies: Type.Array(
+    Type.Object({
+      path: Type.String({ description: 'The file that was left alone.' }),
+      noteId: Type.String(),
+      notePath: Type.String({ description: 'The file that is the note.' }),
+    }),
+    { description: 'Files carrying the id of a note that lives in another file. Not indexed.' },
+  ),
+  skipped: Type.Array(Type.Object({ path: Type.String(), error: Type.String() }), {
+    description: "Files and folders that couldn't be read or indexed. The rest were scanned.",
+  }),
+  folders: Type.Array(FolderSchema, { description: 'Every folder, as it is after the scan.' }),
 });
 
 // ---- vault version control (docs/VAULT_VERSION_CONTROL.md) ------------------
@@ -726,6 +760,9 @@ export const IgnorePreviewSchema = Type.Object({
   truncated: Type.Boolean({ description: 'True if the list was capped.' }),
 });
 
+// identifies a note's text, so a save can tell whether the file changed since it was read
+export const hashText = (s: string): string => createHash('sha256').update(s).digest('hex');
+
 export interface NoteJson {
   id: string;
   ownerId: string;
@@ -733,6 +770,7 @@ export interface NoteJson {
   folderId: string | null;
   title: string;
   body: string;
+  bodyHash: string;
   reviewAt: string | null;
   labels: string[];
   createdAt: string;
@@ -747,6 +785,7 @@ export function rowToNote(row: NotesTable, body: string, labels: string[] = []):
     folderId: row.folder_id,
     title: row.title,
     body,
+    bodyHash: hashText(body),
     reviewAt: row.review_at,
     labels,
     createdAt: row.created_at,

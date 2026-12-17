@@ -174,6 +174,12 @@ test('updateConfig: null patches keep current values; disabled clears next_run_a
 test('runBackup + prune: retention keeps newest N, removes older', async () => {
   const bk = createBackups(ctx.sqlite);
   const d = mkTmp();
+  // its own vault with a note in it: an empty one has nothing to pack, and the default dir is
+  // shared with whatever other test files are running
+  const vault = mkTmp();
+  fs.writeFileSync(path.join(vault, 'n.md'), 'note');
+  const prevVault = process.env.VAULT_DIR;
+  process.env.VAULT_DIR = vault;
 
   // pre-seed older backups so prune has something to remove
   fs.writeFileSync(path.join(d, 'tdx-20200101-000000.db'), 'old');
@@ -199,6 +205,8 @@ test('runBackup + prune: retention keeps newest N, removes older', async () => {
   // the backup also packs the vault history, so opening it stays quick
   const packs = fs.readdirSync(path.join(d, 'vault.git', 'objects', 'pack'));
   assert.ok(packs.some((f) => f.endsWith('.pack')));
+  if (prevVault === undefined) Reflect.deleteProperty(process.env, 'VAULT_DIR');
+  else process.env.VAULT_DIR = prevVault;
 
   // disable so no timer survives this test
   bk.updateConfig({ enabled: false });

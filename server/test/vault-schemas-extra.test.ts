@@ -20,6 +20,7 @@ import type {
   TasksTable,
 } from '../src/db.js';
 import {
+  hashText,
   parseHealth,
   rowToEvent,
   rowToLabel,
@@ -287,6 +288,7 @@ test('rowToNote: maps row + injected body', () => {
     folderId: null,
     title: 'A',
     body: 'hello body',
+    bodyHash: hashText('hello body'),
     reviewAt: null,
     labels: [],
     readableId: null,

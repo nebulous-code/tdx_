@@ -19,12 +19,17 @@ import {
   NoteSchema,
   NoteSearchQuerySchema,
   NoteSearchResponseSchema,
+  NoteStaleSchema,
   NoteSyncQuerySchema,
   NoteSyncResponseSchema,
+  NoteUpdateQuerySchema,
   NoteUpdateSchema,
   NoteVersionSchema,
 } from '../schemas.js';
+import { PreconditionFailed, checkIfMatch, etag } from '../services/concurrency.js';
+import { listFolders } from '../services/folders.js';
 import {
+  EmptyVaultError,
   createNote,
   deleteNote,
   getNote,
@@ -43,6 +48,7 @@ import {
   readIgnoreRulesForOwner,
   writeIgnoreRules,
 } from '../services/vault-settings.js';
+import { autoScan } from '../vault-scan.js';
 import { denyAccess } from './_access.js';
 
 export default async function noteRoutes(app: FastifyInstance): Promise<void> {
@@ -86,7 +92,7 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
   );
 
   // reconcile the DB shadow with the vault (external nvim/Obsidian edits): the
-  // sync button / window-focus / nightly trigger. incremental (default) | full.
+  // sync button, and window focus (auto). incremental (default) | full.
   app.post(
     '/api/notes/sync',
     {
@@ -96,17 +102,29 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
         description:
           'Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). ' +
           '`mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. ' +
+          '`auto=true` is for scans that start on their own: a note with no id is left alone until ' +
+          'its file has gone 15 minutes without a change, and if every note has disappeared the ' +
+          'response is **409** and nothing is archived. ' +
           'Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.',
         tags: ['Notes'],
         querystring: NoteSyncQuerySchema,
-        response: { 200: NoteSyncResponseSchema },
+        response: { 200: NoteSyncResponseSchema, 409: ErrorSchema },
       },
     },
-    async (request) => {
-      const { mode } = request.query as { mode?: 'incremental' | 'full' };
+    async (request, reply) => {
+      const { mode, auto } = request.query as { mode?: 'incremental' | 'full'; auto?: boolean };
+      if (auto) {
+        try {
+          const s = await autoScan(app.db, app.vaultGit, request.user!.id);
+          return { ...s, folders: await listFolders(app.db, request.user!.id) };
+        } catch (err) {
+          if (err instanceof EmptyVaultError) return reply.code(409).send({ error: err.message });
+          throw err;
+        }
+      }
       const summary = await scanVault(app.db, request.user!.id, mode ?? 'incremental');
       app.vaultGit.scheduleSnapshot(); // capture externally-edited files just reconciled
-      return summary;
+      return { ...summary, folders: await listFolders(app.db, request.user!.id) };
     },
   );
 
@@ -220,25 +238,61 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       preHandler: app.requireWrite,
       schema: {
         summary: 'Update a note',
-        description: 'Partial update (rewrites the `.md` file). Requires **write** scope.',
+        description:
+          'Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you ' +
+          'read as `If-Match`: if the file on disk has a different body by now, nothing is written and ' +
+          'the response is **412** with the note as it is on disk under `current`. To replace that ' +
+          'version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to ' +
+          'version history first.',
         tags: ['Notes'],
         params: IdParamSchema,
+        querystring: NoteUpdateQuerySchema,
         body: NoteUpdateSchema,
-        response: { 200: NoteSchema, 403: ErrorSchema, 404: ErrorSchema },
+        response: {
+          200: NoteSchema,
+          403: ErrorSchema,
+          404: ErrorSchema,
+          412: NoteStaleSchema,
+          500: ErrorSchema,
+        },
       },
     },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       if (await denyAccess(app, request, reply, 'note', id, 'write')) return;
-      const note = await updateNote(
-        app.db,
-        request.user!.id,
-        id,
-        request.body as Parameters<typeof updateNote>[3],
-      );
-      if (!note) return reply.code(404).send({ error: 'not found' });
-      app.vaultGit.scheduleSnapshot(); // debounced commit-on-save
-      return reply.send(note);
+      const owner = request.user!.id;
+      const ifMatch = request.headers['if-match'];
+      try {
+        if ((request.query as { overwrite?: boolean }).overwrite) {
+          const current = await getNote(app.db, owner, id);
+          if (!current) return reply.code(404).send({ error: 'not found' });
+          checkIfMatch(ifMatch, current.bodyHash); // stale again → ask again, no snapshot
+          // a note history doesn't keep was offered as one that can't be recovered
+          if (
+            (await app.vaultGit.keeps(owner, current.path)) &&
+            !(await app.vaultGit.snapshotNow('before overwrite'))
+          )
+            return reply
+              .code(500)
+              .send({ error: 'the other version could not be saved to history; nothing changed' });
+        }
+        const note = await updateNote(
+          app.db,
+          owner,
+          id,
+          request.body as Parameters<typeof updateNote>[3],
+          ifMatch,
+        );
+        if (!note) return reply.code(404).send({ error: 'not found' });
+        app.vaultGit.scheduleSnapshot(); // debounced commit-on-save
+        return reply.header('etag', etag(note.bodyHash)).send(note);
+      } catch (err) {
+        if (!(err instanceof PreconditionFailed)) throw err;
+        const current = await getNote(app.db, owner, id);
+        if (!current) return reply.code(404).send({ error: 'not found' });
+        const historyEnabled = await app.vaultGit.keeps(owner, current.path);
+        return reply.code(412).send({ error: 'stale', current, historyEnabled });
+      }
     },
   );
 

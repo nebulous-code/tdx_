@@ -138,6 +138,29 @@ test('sync indexes an externally-created file and writes back a frontmatter id',
   assert.ok(hits.json().some((h: { id: string; title: string }) => h.title === 'external'));
 });
 
+test("saving in tdx keeps the file's own frontmatter; its tags never become labels", async () => {
+  const labelsBefore = (await j('GET', '/api/labels')).json();
+  const header = 'tags:\n  - first\n  - second\n# mine\nsource:\n  id: nested';
+  fs.writeFileSync(vp('Tagged.md'), `---\n${header}\n---\ntext with #inline tag`);
+  await j('POST', '/api/notes/sync');
+  const { id } = (await j('GET', '/api/notes'))
+    .json()
+    .find((n: { title: string }) => n.title === 'Tagged');
+  const note = (await j('GET', `/api/notes/${id}`)).json();
+  assert.deepEqual(note.labels, []);
+  assert.deepEqual((await j('GET', '/api/labels')).json(), labelsBefore);
+
+  // the editor always sends every field, so this is the shape of a real save
+  const save = (patch: object) => j('PUT', `/api/notes/${id}`, { ...note, ...patch });
+  await save({ body: 'edited' });
+  assert.equal(onDisk('Tagged.md'), `---\nid: ${id}\n${header}\n---\nedited`);
+  await save({ body: 'edited', title: 'Tagged Renamed', reviewAt: '2027-01-30' });
+  assert.equal(
+    onDisk('Tagged Renamed.md'),
+    `---\nid: ${id}\nreview: 2027-01-30\n${header}\n---\nedited`,
+  );
+});
+
 test('a rename on disk keeps the note id (so its links would survive)', async () => {
   const note = (await j('POST', '/api/notes', { title: 'Movable', body: 'stays put' })).json();
   fs.renameSync(vp(note.path), vp('moved-note.md'));
@@ -168,6 +191,78 @@ test('an external edit is reindexed (FTS reflects the new content)', async () =>
       .some((h: { id: string }) => h.id === note.id),
     false, // stale word no longer indexed
   );
+});
+
+// ---- a copied file never takes the note's place -----------------------------
+const sync = async (mode = 'incremental') =>
+  (await j('POST', `/api/notes/sync?mode=${mode}`)).json();
+
+test('a copy with the same id is left alone and named, in every scan mode', async () => {
+  const n = (await j('POST', '/api/notes', { title: 'Original', body: 'first text' })).json();
+  fs.writeFileSync(vp('A copy.md'), onDisk('Original.md').replace('first', 'copied'));
+  fs.writeFileSync(vp('Z copy.md'), onDisk('Original.md').replace('first', 'copied'));
+  for (const mode of ['incremental', 'incremental', 'full']) {
+    const s = await sync(mode);
+    assert.deepEqual(s.copies.map((c: { path: string }) => c.path).sort(), [
+      'A copy.md',
+      'Z copy.md',
+    ]);
+    assert.equal(s.copies[0].noteId, n.id);
+    assert.equal(s.copies[0].notePath, 'Original.md');
+    const got = (await j('GET', `/api/notes/${n.id}`)).json();
+    assert.equal(got.path, 'Original.md');
+    assert.equal(got.body, 'first text');
+  }
+  // the original goes away: the newest remaining file becomes the note, the other stays a copy
+  fs.unlinkSync(vp('Original.md'));
+  fs.utimesSync(vp('A copy.md'), new Date(), new Date(Date.now() + 5000));
+  const s = await sync();
+  assert.deepEqual(s.copies, [{ path: 'Z copy.md', noteId: n.id, notePath: 'A copy.md' }]);
+  assert.equal((await j('GET', `/api/notes/${n.id}`)).json().path, 'A copy.md');
+  fs.unlinkSync(vp('Z copy.md'));
+  assert.deepEqual((await sync()).copies, []);
+});
+
+// ---- a save over a newer file -----------------------------------------------
+test('a save based on an old body is refused and writes nothing', async () => {
+  const n = (await j('POST', '/api/notes', { title: 'Raced', body: 'v1' })).json();
+  const put = (body: string, hash: string, query = '') =>
+    app.inject({
+      method: 'PUT',
+      url: `/api/notes/${n.id}${query}`,
+      headers: { cookie, 'if-match': `"${hash}"` },
+      payload: { title: 'Raced Renamed', body },
+    });
+  fs.writeFileSync(vp('Raced.md'), onDisk('Raced.md').replace('v1', 'from vim'));
+  const before = onDisk('Raced.md');
+
+  const stale = await put('from tdx', n.bodyHash);
+  assert.equal(stale.statusCode, 412);
+  assert.equal(stale.json().current.body, 'from vim');
+  assert.equal(stale.json().historyEnabled, false);
+  assert.equal(onDisk('Raced.md'), before);
+  assert.ok(!fs.existsSync(vp('Raced Renamed.md')));
+
+  // overwriting names the version being replaced; an older one is refused again
+  assert.equal((await put('from tdx', n.bodyHash, '?overwrite=true')).statusCode, 412);
+  const ok = await put('from tdx', stale.json().current.bodyHash, '?overwrite=true');
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.json().body, 'from tdx');
+  // the returned hash is good for the next save
+  assert.equal((await put('again', ok.json().bodyHash)).statusCode, 200);
+});
+
+test('a header-only change on disk is not a conflict, and is kept', async () => {
+  const n = (await j('POST', '/api/notes', { title: 'Header', body: 'text' })).json();
+  fs.writeFileSync(vp('Header.md'), onDisk('Header.md').replace('\n---', '\nmood: good\n---'));
+  const res = await app.inject({
+    method: 'PUT',
+    url: `/api/notes/${n.id}`,
+    headers: { cookie, 'if-match': `"${n.bodyHash}"` },
+    payload: { body: 'new text' },
+  });
+  assert.equal(res.statusCode, 200);
+  assert.match(onDisk('Header.md'), /mood: good\n---\n\nnew text$/);
 });
 
 test('removing a file on disk + sync tombstones the note', async () => {

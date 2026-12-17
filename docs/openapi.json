@@ -6781,6 +6781,7 @@
                     "folderId",
                     "title",
                     "body",
+                    "bodyHash",
                     "reviewAt",
                     "labels",
                     "createdAt",
@@ -6811,6 +6812,10 @@
                       "type": "string"
                     },
                     "body": {
+                      "type": "string"
+                    },
+                    "bodyHash": {
+                      "description": "Hash of `body`. Send it back as `If-Match` when saving to detect a newer file.",
                       "type": "string"
                     },
                     "reviewAt": {
@@ -6981,7 +6986,7 @@
         "tags": [
           "Notes"
         ],
-        "description": "Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). `mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.",
+        "description": "Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidian). `mode=incremental` (default) only rescans changed files; `mode=full` rescans everything. `auto=true` is for scans that start on their own: a note with no id is left alone until its file has gone 15 minutes without a change, and if every note has disappeared the response is **409** and nothing is archived. Requires **write** scope. Returns counts of scanned/updated/tombstoned notes.",
         "parameters": [
           {
             "schema": {
@@ -7003,6 +7008,15 @@
             "in": "query",
             "name": "mode",
             "required": false
+          },
+          {
+            "schema": {
+              "type": "boolean"
+            },
+            "in": "query",
+            "name": "auto",
+            "required": false,
+            "description": "A scan nobody pressed a button for. Always incremental."
           }
         ],
         "responses": {
@@ -7015,7 +7029,10 @@
                   "required": [
                     "scanned",
                     "updated",
-                    "tombstoned"
+                    "tombstoned",
+                    "copies",
+                    "skipped",
+                    "folders"
                   ],
                   "properties": {
                     "scanned": {
@@ -7026,8 +7043,149 @@
                     },
                     "tombstoned": {
                       "type": "integer"
+                    },
+                    "copies": {
+                      "description": "Files carrying the id of a note that lives in another file. Not indexed.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "path",
+                          "noteId",
+                          "notePath"
+                        ],
+                        "properties": {
+                          "path": {
+                            "description": "The file that was left alone.",
+                            "type": "string"
+                          },
+                          "noteId": {
+                            "type": "string"
+                          },
+                          "notePath": {
+                            "description": "The file that is the note.",
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "skipped": {
+                      "description": "Files and folders that couldn't be read or indexed. The rest were scanned.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "path",
+                          "error"
+                        ],
+                        "properties": {
+                          "path": {
+                            "type": "string"
+                          },
+                          "error": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "folders": {
+                      "description": "Every folder, as it is after the scan.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "parentId",
+                          "name",
+                          "path",
+                          "color",
+                          "glyph",
+                          "collapsed",
+                          "position",
+                          "createdAt",
+                          "updatedAt",
+                          "readableId"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "parentId": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "color": {
+                            "type": "string"
+                          },
+                          "glyph": {
+                            "type": "string"
+                          },
+                          "collapsed": {
+                            "type": "boolean"
+                          },
+                          "position": {
+                            "type": "integer"
+                          },
+                          "createdAt": {
+                            "type": "string"
+                          },
+                          "updatedAt": {
+                            "type": "string"
+                          },
+                          "readableId": {
+                            "anyOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        }
+                      }
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error response body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Error response body.",
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "description": "Human-readable error message.",
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "The offending input field, on validation errors.",
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "not found"
                 }
               }
             }
@@ -7399,6 +7557,7 @@
                     "folderId",
                     "title",
                     "body",
+                    "bodyHash",
                     "reviewAt",
                     "labels",
                     "createdAt",
@@ -7429,6 +7588,10 @@
                       "type": "string"
                     },
                     "body": {
+                      "type": "string"
+                    },
+                    "bodyHash": {
+                      "description": "Hash of `body`. Send it back as `If-Match` when saving to detect a newer file.",
                       "type": "string"
                     },
                     "reviewAt": {
@@ -7546,7 +7709,7 @@
         "tags": [
           "Notes"
         ],
-        "description": "Partial update (rewrites the `.md` file). Requires **write** scope.",
+        "description": "Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you read as `If-Match`: if the file on disk has a different body by now, nothing is written and the response is **412** with the note as it is on disk under `current`. To replace that version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to version history first.",
         "requestBody": {
           "required": true,
           "content": {
@@ -7594,6 +7757,15 @@
         "parameters": [
           {
             "schema": {
+              "type": "boolean"
+            },
+            "in": "query",
+            "name": "overwrite",
+            "required": false,
+            "description": "The user chose to replace a newer version: save the file on disk to version history first."
+          },
+          {
+            "schema": {
               "type": "string"
             },
             "in": "path",
@@ -7617,6 +7789,7 @@
                     "folderId",
                     "title",
                     "body",
+                    "bodyHash",
                     "reviewAt",
                     "labels",
                     "createdAt",
@@ -7647,6 +7820,10 @@
                       "type": "string"
                     },
                     "body": {
+                      "type": "string"
+                    },
+                    "bodyHash": {
+                      "description": "Hash of `body`. Send it back as `If-Match` when saving to detect a newer file.",
                       "type": "string"
                     },
                     "reviewAt": {
@@ -7730,6 +7907,154 @@
             }
           },
           "404": {
+            "description": "Error response body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Error response body.",
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "description": "Human-readable error message.",
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "The offending input field, on validation errors.",
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "not found"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error",
+                    "current",
+                    "historyEnabled"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "current": {
+                      "description": "A markdown note. `body` is read live from the vault file (not stored in the DB); `path` is relative to the vault root and `folderId` is derived from its directory.",
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "ownerId",
+                        "path",
+                        "folderId",
+                        "title",
+                        "body",
+                        "bodyHash",
+                        "reviewAt",
+                        "labels",
+                        "createdAt",
+                        "updatedAt",
+                        "readableId"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "ownerId": {
+                          "type": "string"
+                        },
+                        "path": {
+                          "type": "string"
+                        },
+                        "folderId": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "title": {
+                          "type": "string"
+                        },
+                        "body": {
+                          "type": "string"
+                        },
+                        "bodyHash": {
+                          "description": "Hash of `body`. Send it back as `If-Match` when saving to detect a newer file.",
+                          "type": "string"
+                        },
+                        "reviewAt": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "labels": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "createdAt": {
+                          "type": "string"
+                        },
+                        "updatedAt": {
+                          "type": "string"
+                        },
+                        "readableId": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "example": {
+                        "id": "45957642-4ace-4243-8c9e-b89f420e1c76",
+                        "ownerId": "u_1",
+                        "path": "Garden/Tomato care log.md",
+                        "folderId": "0ea5…",
+                        "title": "Tomato care log",
+                        "body": "# Tomatoes\n\nWater deeply twice a week.\n",
+                        "reviewAt": null,
+                        "labels": [
+                          "garden"
+                        ],
+                        "createdAt": "2026-07-15T09:00:00.000Z",
+                        "updatedAt": "2026-07-15T09:00:00.000Z",
+                        "readableId": "n_0011"
+                      }
+                    },
+                    "historyEnabled": {
+                      "description": "Whether an overwritten version would stay recoverable from version history.",
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
             "description": "Error response body.",
             "content": {
               "application/json": {
@@ -8105,6 +8430,7 @@
                     "folderId",
                     "title",
                     "body",
+                    "bodyHash",
                     "reviewAt",
                     "labels",
                     "createdAt",
@@ -8135,6 +8461,10 @@
                       "type": "string"
                     },
                     "body": {
+                      "type": "string"
+                    },
+                    "bodyHash": {
+                      "description": "Hash of `body`. Send it back as `If-Match` when saving to detect a newer file.",
                       "type": "string"
                     },
                     "reviewAt": {
@@ -8309,6 +8639,7 @@
                     "folderId",
                     "title",
                     "body",
+                    "bodyHash",
                     "reviewAt",
                     "labels",
                     "createdAt",
@@ -8339,6 +8670,10 @@
                       "type": "string"
                     },
                     "body": {
+                      "type": "string"
+                    },
+                    "bodyHash": {
+                      "description": "Hash of `body`. Send it back as `If-Match` when saving to detect a newer file.",
                       "type": "string"
                     },
                     "reviewAt": {

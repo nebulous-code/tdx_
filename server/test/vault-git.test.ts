@@ -90,6 +90,39 @@ test('commitVault: editor/OS cruft is ignored', async () => {
   assert.ok(!tracked.includes('.obsidian'));
 });
 
+test('commitVault: the sync client’s files are ignored, also in a repo made before the rule', async () => {
+  const vaultDir = mkTmp('tdx-vault-');
+  const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');
+  const own = (p: string) => path.join(vaultDir, 'owner1', p);
+  const opts = { vaultDir, gitDir, committer, reason: 'test', now: 't' };
+  fs.mkdirSync(own('Sub'), { recursive: true });
+  fs.writeFileSync(own('first.md'), 'hi\n');
+  await commitVault(opts);
+  // what an older version left behind: an exclude file without the newer rules
+  fs.writeFileSync(path.join(gitDir, 'info', 'exclude'), '.obsidian/\n');
+
+  fs.mkdirSync(own('.space'));
+  for (const f of [
+    '.space/readme.md',
+    '.OpenCloudSync.log',
+    '.OpenCloudSync.log.1',
+    '.sync_journal.db',
+    '.sync_journal.db-wal',
+    'Sub/.Half Note.md.~1a2b3c4d',
+  ])
+    fs.writeFileSync(own(f), 'x');
+  assert.equal((await commitVault(opts)).committed, false); // nothing but sync files → no snapshot
+
+  // everything else in the space is still kept, markdown or not
+  const kept = ['Sub/.tdx-folder.json', 'Sub/photo.png', 'a ~draft.md', 'x (conflicted copy).md'];
+  for (const f of kept) fs.writeFileSync(own(f), 'x');
+  await commitVault(opts);
+  assert.deepEqual(
+    git(gitDir, ['ls-files', '-z']).split('\0').filter(Boolean).sort(),
+    ['first.md', ...kept].map((f) => `owner1/${f}`).sort(),
+  );
+});
+
 test('commitVault: size threshold unstages an over-size file (Feature C)', async () => {
   const vaultDir = mkTmp('tdx-vault-');
   const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');
@@ -108,6 +141,19 @@ test('commitVault: size threshold unstages an over-size file (Feature C)', async
   const tracked = git(gitDir, ['ls-files']);
   assert.ok(tracked.includes('owner1/small.md'));
   assert.ok(!tracked.includes('owner1/big.md')); // over the 10-byte cap → never committed
+});
+
+test('commitVault: an over-size file with nothing else changed is a clean run, not a failure', async () => {
+  const vaultDir = mkTmp('tdx-vault-');
+  const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');
+  const ignoreRules = { globs: [], maxBytes: 10 };
+  const opts = { vaultDir, gitDir, committer, reason: 'test', now: 't', ignoreRules };
+  fs.writeFileSync(path.join(vaultDir, 'small.md'), 'hi');
+  await commitVault(opts);
+  fs.writeFileSync(path.join(vaultDir, 'big.png'), 'x'.repeat(100)); // never tracked
+  assert.deepEqual(await commitVault(opts), { committed: false, changed: 0 });
+  fs.writeFileSync(path.join(vaultDir, 'small.md'), 'x'.repeat(100)); // tracked, then outgrew it
+  assert.deepEqual(await commitVault(opts), { committed: false, changed: 0 });
 });
 
 test('commitVault: user ignore globs exclude matching files (Feature C)', async () => {

@@ -34,6 +34,7 @@ import { migrateVaultLayout } from './services/notes.js';
 import { backfillReadableIds } from './services/readableIds.js';
 import { ensureDefaultSavedQueries } from './services/savedQueries.js';
 import { type VaultGit, createVaultGit } from './vault-git.js';
+import { startAutoScans } from './vault-scan.js';
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -176,6 +177,9 @@ if (invokedDirectly) {
   try {
     await app.listen({ port, host });
     app.backups.init(); // arm the daily backup scheduler (real boot only, not tests)
+    startAutoScans(app.db, app.vaultGit, (err) =>
+      app.log.error(err, 'automatic vault scan failed'),
+    );
   } catch (err) {
     app.log.error(err);
     process.exit(1);

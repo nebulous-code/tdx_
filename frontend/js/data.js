@@ -169,6 +169,7 @@
     // Notes and the full event series aren't in the store (they're fetched per-screen), but
     // the markdown renderer needs to resolve [[t_0001]] / [[task:<uuid>]] links to a TITLE from
     // anywhere a body renders. fetchNotes/fetchEventList fill these; resolveLink reads them.
+    notesRev: 0,             // bumped when notes changed outside the notes list → it reloads
     noteCache: [],           // last-fetched note list (id, title, readableId, …)
     eventCache: [],          // last-fetched event series (±1y window, deduped)
     eventDetailOpen: false,  // the event editor drawer

@@ -28,6 +28,25 @@ export function vaultRoot(owner: string): string {
   return dir;
 }
 
+// Everything that changes an owner's vault (a scan, a note or folder write) runs one at a time.
+// Each is several steps over a file and its rows, and scans start on their own: one landing
+// between another's steps could index a note twice, or claim a folder being created.
+// Not re-entrant: a locked function must not call another locked one.
+const queues = new Map<string, Promise<unknown>>();
+export function withVaultLock<T>(owner: string, fn: () => Promise<T>): Promise<T> {
+  const run = (queues.get(owner) ?? Promise.resolve()).then(fn);
+  queues.set(
+    owner,
+    run.catch(() => undefined), // a failure must not block whatever is next
+  );
+  return run;
+}
+export function vaultLocked<D, A extends unknown[], R>(
+  fn: (db: D, owner: string, ...args: A) => Promise<R>,
+): (db: D, owner: string, ...args: A) => Promise<R> {
+  return (db, owner, ...args) => withVaultLock(owner, () => fn(db, owner, ...args));
+}
+
 // absolute path for an owner-relative note path, asserted to stay within the owner's root
 export function abs(owner: string, relPath: string): string {
   const root = vaultRoot(owner);
@@ -36,4 +55,57 @@ export function abs(owner: string, relPath: string): string {
     throw new Error(`vault path escapes its root: ${relPath}`);
   }
   return p;
+}
+
+export interface VaultProblem {
+  path: string;
+  error: string;
+}
+export interface VaultWalk {
+  files: string[]; // every .md, relative to the owner's root
+  dirs: string[]; // every subdir, parents before their children
+  unreadable: VaultProblem[]; // couldn't be listed or opened: what's inside is unknown, not gone
+}
+export function walkVault(owner: string): VaultWalk {
+  const root = vaultRoot(owner);
+  const out: VaultWalk = { files: [], dirs: [], unreadable: [] };
+  const walk = (rel: string) => {
+    let entries: fs.Dirent[];
+    try {
+      // a dir can be listed without being enterable (read but no execute permission), and then
+      // nothing in it can be looked at: not knowing is different from being gone
+      fs.accessSync(path.join(root, rel), fs.constants.X_OK);
+      entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true });
+    } catch (err) {
+      if (!rel) throw err; // the vault itself: nothing can be said about any of it
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+        out.unreadable.push({ path: rel, error: problemText(err) });
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue; // skip dotfiles/dirs (e.g. .obsidian)
+      if (ent.isSymbolicLink()) continue; // don't follow symlinks out of the vault
+      const p = path.join(rel, ent.name);
+      // a name that isn't UTF-8 comes back altered, so the path leads nowhere
+      if (ent.name.includes('\uFFFD') && !fs.existsSync(path.join(root, p))) {
+        out.unreadable.push({ path: p, error: 'its name is not valid UTF-8' });
+        continue;
+      }
+      if (ent.isDirectory()) {
+        out.dirs.push(p);
+        walk(p);
+      } else if (ent.isFile() && ent.name.endsWith('.md')) out.files.push(p);
+    }
+  };
+  walk('');
+  return out;
+}
+export function isUnder(dirs: VaultProblem[], relPath: string): boolean {
+  return dirs.some((d) => relPath === d.path || relPath.startsWith(`${d.path}/`));
+}
+export function problemText(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === 'EACCES' || code === 'EPERM') return 'permission denied';
+  if (code === 'SQLITE_CONSTRAINT_PRIMARYKEY') return 'its id belongs to a note of another user';
+  return (err as Error).message;
 }

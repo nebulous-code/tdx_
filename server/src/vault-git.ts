@@ -34,7 +34,19 @@ const execFileP = promisify(execFile);
 // editor/OS cruft we never want in the snapshot. Written to <gitDir>/info/exclude —
 // repo-local, so no .gitignore lands in the user's vault. User globs (Feature C) are
 // appended to this fixed base.
-const IGNORE = ['.obsidian/', '.DS_Store', '*.tmp', '*.swp', 'Thumbs.db'];
+const IGNORE = [
+  '.obsidian/',
+  '.DS_Store',
+  '*.tmp',
+  '*.swp',
+  'Thumbs.db',
+  // the OpenCloud sync client's own files, for a vault that is a synced space: its log, its
+  // folder, its database (with -wal/-shm), and downloads still under way (`.Note.md.~1a2b3c`)
+  '.OpenCloudSync.log*',
+  '.space/',
+  '.sync_journal.db*',
+  '.*.~[0-9a-f]*',
+];
 
 const DEBOUNCE_MS = 5000;
 
@@ -82,8 +94,8 @@ function readIgnoreRules(sqlite: Sqlite): IgnoreRules {
   return { globs: [], maxBytes: null };
 }
 
-// Repo-local ignore = fixed cruft + user globs. `commitVault` seeds it only at init, so
-// a rules change must actively rewrite it (see VaultGit.writeExclude).
+// Repo-local ignore = fixed cruft + user globs. `commitVault` rewrites it before every
+// snapshot, so a repo made by an older version gets rules added to IGNORE since.
 export function writeExcludeFile(gitDir: string, rules: IgnoreRules): void {
   fs.mkdirSync(path.join(gitDir, 'info'), { recursive: true });
   fs.writeFileSync(
@@ -140,11 +152,10 @@ export async function commitVault(opts: {
   const { vaultDir, gitDir, committer, reason, now } = opts;
   const rules = opts.ignoreRules ?? { globs: [], maxBytes: null };
 
-  // 1. init once (a repo has a HEAD file). Seed the repo-local ignore at init.
-  if (!fs.existsSync(path.join(gitDir, 'HEAD'))) {
+  // 1. init once (a repo has a HEAD file), then bring the repo-local ignore up to date
+  if (!fs.existsSync(path.join(gitDir, 'HEAD')))
     await runGit(['init', '--quiet'], gitDir, vaultDir);
-    writeExcludeFile(gitDir, rules);
-  }
+  writeExcludeFile(gitDir, rules);
 
   // 2. stage the whole tree
   await runGit(['add', '-A'], gitDir, vaultDir);
@@ -166,9 +177,10 @@ export async function commitVault(opts: {
     }
   }
 
-  // 4. skip-if-clean
+  // 4. skip if nothing is staged. An over-size file left out by step 3 still shows here, as
+  //    untracked (`??`) or unstaged (` M`); counting it would make an empty commit, which fails.
   const porcelain = await runGit(['status', '--porcelain'], gitDir, vaultDir);
-  const changed = porcelain.split('\n').filter((l) => l.trim().length > 0).length;
+  const changed = porcelain.split('\n').filter((l) => /^[^ ?]/.test(l)).length;
   if (changed === 0) return { committed: false, changed: 0 };
 
   // 5. commit with an explicit identity (no persistent git config needed)
@@ -375,9 +387,11 @@ async function purgeInRepo(gitDir: string, vaultDir: string, gitPath: string): P
 
 export interface VaultGit {
   scheduleSnapshot(): void;
+  snapshotNow(reason: string): Promise<boolean>;
   pause(): void;
   resume(): void;
   enabled(): boolean;
+  keeps(owner: string, relPath: string): Promise<boolean>;
   history(owner: string, relPath: string): Promise<VaultVersion[]>;
   versionText(owner: string, relPath: string, ref: string): Promise<string>;
   lastLiveRef(owner: string, relPath: string): Promise<string | null>;
@@ -411,6 +425,11 @@ export function createVaultGit(sqlite: Sqlite): VaultGit {
       }, DEBOUNCE_MS);
       timer.unref();
     },
+    // Snapshot and wait for it — for when the current files must be in history BEFORE the
+    // caller replaces one. false = they are not (backups off, or the snapshot failed).
+    async snapshotNow(reason) {
+      return (await snapshotVault(sqlite, { reason })) !== null;
+    },
     pause() {
       suspended = true;
       if (timer) {
@@ -423,6 +442,23 @@ export function createVaultGit(sqlite: Sqlite): VaultGit {
     },
     enabled() {
       return !!repo();
+    },
+
+    // Whether a snapshot would include this file: backups are on and no ignore rule covers it.
+    async keeps(owner, relPath) {
+      const r = repo();
+      if (!r) return false;
+      const rel = `${owner}/${relPath}`;
+      const { maxBytes } = readIgnoreRules(sqlite);
+      const size = fs.statSync(path.join(r.vaultDir, rel), { throwIfNoEntry: false })?.size ?? 0;
+      if (maxBytes != null && size > maxBytes) return false;
+      if (!ready(r)) return true; // no repo to ask yet
+      try {
+        await runGit(['check-ignore', '-q', '--', rel], r.gitDir, r.vaultDir);
+        return false; // exit 0 = ignored
+      } catch (err) {
+        return (err as { code?: unknown }).code === 1; // 1 = not ignored; anything else = unknown
+      }
     },
 
     async history(owner, relPath) {
