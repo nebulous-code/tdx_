@@ -43,6 +43,37 @@ after(async () => {
   fs.rmSync(vault, { recursive: true, force: true });
 });
 
+test('overwriting a newer file saves that version to history first', async () => {
+  const n = (await j('POST', '/api/notes', { title: 'Overwrite', body: 'v1' })).json();
+  const file = path.join(vault, ownerId, 'Overwrite.md');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('v1', 'from vim'));
+  const put = (hash: string, query = '') =>
+    app.inject({
+      method: 'PUT',
+      url: `/api/notes/${n.id}${query}`,
+      headers: { cookie, 'if-match': `"${hash}"` },
+      payload: { body: 'from tdx' },
+    });
+  const stale = (await put(n.bodyHash)).json();
+  assert.equal(stale.historyEnabled, true);
+  assert.equal((await put(stale.current.bodyHash, '?overwrite=true')).statusCode, 200);
+
+  const [latest] = (await j('GET', `/api/notes/${n.id}/history`)).json();
+  const ver = (await j('GET', `/api/notes/${n.id}/history/${latest.ref}`)).json();
+  assert.match(ver.text, /from vim/);
+
+  // if that version can't be saved, it isn't replaced
+  const current = (await j('GET', `/api/notes/${n.id}`)).json();
+  const { dir } = ctx.sqlite.prepare('SELECT dir FROM backup_config WHERE id = 1').get() as {
+    dir: string;
+  };
+  ctx.sqlite.prepare('UPDATE backup_config SET dir = ? WHERE id = 1').run(file); // not a directory
+  const failed = await put(current.bodyHash, '?overwrite=true');
+  ctx.sqlite.prepare('UPDATE backup_config SET dir = ? WHERE id = 1').run(dir);
+  assert.equal(failed.statusCode, 500);
+  assert.match(fs.readFileSync(file, 'utf8'), /from tdx/);
+});
+
 // ---- Feature A ----
 test('history + version + restore round trip', async () => {
   const n = (await j('POST', '/api/notes', { title: 'VC', body: 'v1' })).json();

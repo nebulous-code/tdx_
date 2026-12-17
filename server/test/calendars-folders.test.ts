@@ -269,6 +269,34 @@ test('reconcile reuses an existing marker id for an external dir', async () => {
   assert.equal(folder.glyph, '★');
 });
 
+test('scan writes a known folder’s missing marker back, with its id and styling', async () => {
+  const f = (
+    await j('POST', '/api/folders', { name: 'Unmarked', color: '#46d369', glyph: '★' })
+  ).json();
+  const marker = vp('Unmarked/.tdx-folder.json');
+  fs.rmSync(marker);
+  await j('POST', '/api/notes/sync', { mode: 'changed' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), {
+    id: f.id,
+    color: '#46d369',
+    glyph: '★',
+  });
+
+  // an unreadable marker isn't missing: left as it is
+  fs.writeFileSync(marker, '{ half');
+  await j('POST', '/api/notes/sync', { mode: 'changed' });
+  assert.equal(fs.readFileSync(marker, 'utf8'), '{ half');
+});
+
+test('scan gives no marker to a new dir at the old name of a folder renamed outside', async () => {
+  const f = (await j('POST', '/api/folders', { name: 'Was' })).json();
+  fs.renameSync(vp('Was'), vp('Now'));
+  fs.mkdirSync(vp('Was'));
+  await j('POST', '/api/notes/sync', { mode: 'changed' });
+  assert.ok(!fs.existsSync(vp('Was/.tdx-folder.json')));
+  assert.equal(JSON.parse(fs.readFileSync(vp('Now/.tdx-folder.json'), 'utf8')).id, f.id);
+});
+
 test('folder name collision suffixes the dir; junk names fall back', async () => {
   const a = (await j('POST', '/api/folders', { name: 'Dup' })).json();
   const b = (await j('POST', '/api/folders', { name: 'Dup' })).json();

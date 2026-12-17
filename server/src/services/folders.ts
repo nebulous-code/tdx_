@@ -279,14 +279,26 @@ export async function reconcileFolders(db: DB, owner: string): Promise<void> {
 
   const existing = await db
     .selectFrom('folders')
-    .select(['id', 'path'])
+    .select(['id', 'path', 'color', 'glyph'])
     .where('owner_id', '=', owner)
     .execute();
   const byPath = new Map(existing.map((f) => [f.path, f.id]));
+  const rowByPath = new Map(existing.map((f) => [f.path, f]));
+  const markers = new Map(dirs.map((d) => [d, readMarker(owner, d)]));
+  const markerIds = new Set([...markers.values()].map((m) => m?.id));
 
   for (const relDir of dirs) {
-    if (byPath.has(relDir)) continue;
-    const marker = readMarker(owner, relDir);
+    const row = rowByPath.get(relDir);
+    if (row) {
+      // A known folder whose marker is gone (a sync client that skips dotfiles downloaded
+      // the space again) gets it back from the row, or a later outside rename would lose its
+      // styling. Not if another dir carries the id: that dir is this folder, renamed, and
+      // this one is new. An unreadable marker isn't missing, so it's left alone.
+      if (!markerIds.has(row.id) && !fs.existsSync(abs(owner, path.join(relDir, MARKER))))
+        writeMarker(owner, relDir, { id: row.id, color: row.color, glyph: row.glyph });
+      continue;
+    }
+    const marker = markers.get(relDir);
     const id = marker?.id ?? newId();
     const color = marker?.color ?? '#ffb000';
     // COERCE, don't trust: .tdx-folder.json lives in the user's own vault, so its glyph never

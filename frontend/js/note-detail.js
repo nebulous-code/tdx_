@@ -12,7 +12,7 @@ window.NoteDetail = {
   mixins: [window.KbForm, window.LabelPickable],
   data() {
     return {
-      f: { id: null, title: '', body: '', folderId: null, reviewAt: '', labels: [], readableId: null },
+      f: { id: null, title: '', body: '', folderId: null, reviewAt: '', labels: [], readableId: null, bodyHash: null },
       _orig: '',
       loaded: false,
       kbAutofocus: false,   // editing an existing note → start in nav mode, not in the title
@@ -52,10 +52,13 @@ window.NoteDetail = {
     async load() {
       const n = await this.store.getNote(this.store.selectedNoteId);
       if (!n) { this.$emit('close'); return; }
+      this.seed(n);
+    },
+    seed(n) {
       this.f = {
         id: n.id, title: n.title, body: n.body,
         folderId: n.folderId || null, reviewAt: n.reviewAt || '',
-        labels: [...(n.labels || [])], readableId: n.readableId,
+        labels: [...(n.labels || [])], readableId: n.readableId, bodyHash: n.bodyHash,
       };
       this._orig = JSON.stringify(this.snap());
       this.loaded = true;
@@ -107,11 +110,19 @@ window.NoteDetail = {
     labelIds() { return this.f.labels; },   // LabelPickable binds the picker to this array
     async save() {
       const t = this.f.title.trim(); if (!t) return;
-      const ok = await this.store.saveNote({
-        id: this.f.id, title: t, body: this.f.body,
+      if (this._saving) return;   // a second Enter would carry the old hash and look like a conflict
+      this._saving = true;
+      const n = await this.store.saveNote({
+        id: this.f.id, title: t, body: this.f.body, bodyHash: this.f.bodyHash,
         folderId: this.f.folderId || null, reviewAt: this.f.reviewAt || null, labels: [...this.f.labels],
       });
-      if (ok) { this._orig = JSON.stringify(this.snap()); this.$emit('close'); }
+      this._saving = false;
+      if (!n) return;
+      if (n.conflict) this.store.toast(this.store.noteSavedMsg(n));
+      if (n.conflict === 'discard') { this.seed(n); return; }              // stay, on the version on disk
+      this._orig = JSON.stringify(this.snap());
+      if (n.conflict === 'copy') this.store.openNoteDrawer(n.id);          // swap to the new note
+      else this.$emit('close');
     },
     openFull() { const id = this.f.id; this.store.noteDetailOpen = false; if (id) this.store.openNote(id); },
     // ---- version history (vault version control) ----

@@ -248,9 +248,9 @@ Responses: 200, 403, 404
 
 ### `PUT /api/notes/{id}` — Update a note
 
-Partial update (rewrites the `.md` file). Requires **write** scope.
+Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you read as `If-Match`: if the file on disk has a different body by now, nothing is written and the response is **412** with the note as it is on disk under `current`. To replace that version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to version history first.
 
-Responses: 200, 403, 404
+Responses: 200, 403, 404, 412, 500
 
 ### `DELETE /api/notes/{id}` — Delete a note
 

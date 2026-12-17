@@ -1,0 +1,185 @@
+// note-conflict.spec.ts — saving a note whose file changed since it was opened must ask, never
+// overwrite. "Somewhere else" is played by a save through the API without If-Match, which changes
+// the file behind the open editor exactly as another program would.
+import { type Page, expect, test } from '@playwright/test';
+
+const uniq = () => `${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
+const popup = (page: Page) => page.getByTestId('stale-popup');
+const toast = (page: Page, text: string) => page.getByTestId('toast').filter({ hasText: text });
+const KEY_DELAY = 600; // the popup ignores letters for its first half second
+
+async function makeNote(page: Page, body: string) {
+  const title = `conflict ${uniq()}`;
+  const r = await page.request.post('/api/notes', { data: { title, body } });
+  expect(r.ok()).toBeTruthy();
+  return { id: (await r.json()).id as string, title };
+}
+const bodyOf = async (page: Page, id: string) =>
+  (await (await page.request.get(`/api/notes/${id}`)).json()).body.trim();
+async function editElsewhere(page: Page, id: string, body: string) {
+  expect((await page.request.put(`/api/notes/${id}`, { data: { body } })).ok()).toBeTruthy();
+}
+async function openEditor(page: Page, id: string) {
+  await page.goto('/#/notes');
+  await expect(page.getByTestId('note-quickadd')).toBeVisible();
+  await page.evaluate((i) => (window as any).store.openNote(i), id);
+  await expect(page.getByTestId('note-editor')).toBeVisible();
+}
+// open a note, change it elsewhere, type over it and press Esc (which saves)
+async function conflict(page: Page) {
+  const note = await makeNote(page, 'original');
+  await openEditor(page, note.id);
+  await editElsewhere(page, note.id, 'theirs');
+  await page.keyboard.press('i');
+  const area = page.locator('.note-editor textarea');
+  await area.fill('mine');
+  await area.press('Escape');
+  await expect(popup(page)).toBeVisible();
+  return note;
+}
+
+test('overwrite keeps my text', async ({ page }) => {
+  const note = await conflict(page);
+  expect(await bodyOf(page, note.id)).toBe('theirs'); // nothing written yet
+  await page.waitForTimeout(KEY_DELAY);
+  await page.keyboard.press('o');
+  await expect(popup(page)).toBeHidden();
+  await expect.poll(() => bodyOf(page, note.id)).toBe('mine');
+});
+
+test('save as new note keeps both and opens the new one', async ({ page }) => {
+  const note = await conflict(page);
+  await page.waitForTimeout(KEY_DELAY);
+  await page.keyboard.press('s');
+  await expect(page.getByTestId('note-title')).toHaveValue(
+    /^conflict .* \(tdx edit \d{4}-\d\d-\d\d \d{4}\)$/,
+  );
+  expect(await bodyOf(page, note.id)).toBe('theirs');
+  const copy = await page.getByTestId('note-title').inputValue();
+  const all = await (await page.request.get('/api/notes')).json();
+  const made = all.find((n: { title: string }) => n.title === copy);
+  expect(made.id).not.toBe(note.id);
+  expect(await bodyOf(page, made.id)).toBe('mine');
+});
+
+test('discard loads the version on disk', async ({ page }) => {
+  const note = await conflict(page);
+  await page.waitForTimeout(KEY_DELAY);
+  await page.keyboard.press('d');
+  await expect(toast(page, 'loaded the version on disk')).toBeVisible();
+  await expect(page.locator('.note-editor')).toContainText('theirs');
+  expect(await bodyOf(page, note.id)).toBe('theirs');
+});
+
+test('enter and early letters do nothing; esc keeps the edits and the next save asks again', async ({
+  page,
+}) => {
+  const note = await conflict(page);
+  await page.keyboard.press('d'); // too soon: still the editor's key as far as the user knows
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(KEY_DELAY);
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Control+d');
+  await page.keyboard.press('x');
+  await expect(popup(page)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(popup(page)).toBeHidden();
+  await expect(page.locator('.note-editor')).toContainText('mine');
+  expect(await bodyOf(page, note.id)).toBe('theirs');
+  await page.keyboard.press('Enter'); // the editor's save
+  await expect(popup(page)).toBeVisible();
+});
+
+test('a change made while the popup is open is asked about too', async ({ page }) => {
+  const note = await conflict(page);
+  await editElsewhere(page, note.id, 'theirs again');
+  await page.getByRole('button', { name: 'Overwrite' }).click();
+  await expect(popup(page)).toBeVisible();
+  expect(await bodyOf(page, note.id)).toBe('theirs again');
+});
+
+test('the side drawer asks, and save as new note swaps it to the new note', async ({ page }) => {
+  const note = await makeNote(page, 'original');
+  await page.goto('/#/notes');
+  await expect(page.getByTestId('note-quickadd')).toBeVisible();
+  await page.evaluate((i) => (window as any).store.openNoteDrawer(i), note.id);
+  const title = page.locator('.detail .d-title');
+  await expect(title).toHaveValue(note.title);
+  await editElsewhere(page, note.id, 'theirs');
+  await title.press('Enter');
+  await expect(popup(page)).toBeVisible();
+  await page.getByRole('button', { name: 'Save as new note' }).click();
+  await expect(title).toHaveValue(/\(tdx edit /);
+  await expect(page.locator('.notes').getByText(`${note.title} (tdx edit`)).toBeVisible(); // in the list
+  expect(await bodyOf(page, note.id)).toBe('theirs');
+});
+
+test('a checkbox asks; two quick ones on an unchanged note do not', async ({ page }) => {
+  // the block under the cursor shows as raw text, so the list can't be the first one
+  const note = await makeNote(page, 'intro\n\n- [ ] one\n- [ ] two');
+  await openEditor(page, note.id);
+  const boxes = page.locator('.note-editor .md-check');
+  await expect(boxes).toHaveCount(2);
+  // both clicks land before the first save can answer
+  await page.evaluate(() => {
+    const hit = (i: number) =>
+      (document.querySelectorAll('.note-editor .md-check')[i] as HTMLElement).click();
+    hit(0);
+    return Promise.resolve().then(() => hit(1));
+  });
+  await expect.poll(() => bodyOf(page, note.id)).toBe('intro\n\n- [x] one\n- [x] two');
+  await expect(popup(page)).toBeHidden();
+
+  await editElsewhere(page, note.id, 'intro\n\n- [ ] theirs\n- [ ] two');
+  await boxes.first().click();
+  await expect(popup(page)).toBeVisible();
+  expect(await bodyOf(page, note.id)).toBe('intro\n\n- [ ] theirs\n- [ ] two');
+});
+
+test('the shortcut letters are underlined with no gap after them', async ({ page }) => {
+  await conflict(page);
+  const labels = await popup(page)
+    .locator('button u')
+    .evaluateAll((us) =>
+      us.map((u) => {
+        const rest = document.createRange();
+        rest.selectNodeContents(u.nextSibling as Node);
+        return {
+          letter: u.textContent,
+          line: getComputedStyle(u).textDecorationLine,
+          gap: rest.getBoundingClientRect().left - u.getBoundingClientRect().right,
+        };
+      }),
+    );
+  expect(labels.map((l) => l.letter)).toEqual(['D', 'S', 'O']);
+  for (const l of labels) {
+    expect(l.line).toBe('underline');
+    expect(Math.abs(l.gap)).toBeLessThan(0.1);
+  }
+});
+
+test('the popup says whether the other version can be recovered', async ({ page }) => {
+  let historyEnabled = true;
+  await page.route(/\/api\/notes\/[^/]+$/, async (route) => {
+    const r = await route.fetch();
+    if (r.status() !== 412) return route.fulfill({ response: r });
+    return route.fulfill({ response: r, json: { ...(await r.json()), historyEnabled } });
+  });
+  await conflict(page);
+  await expect(popup(page)).toContainText("stays in this note's history");
+  await page.keyboard.press('Escape');
+  historyEnabled = false;
+  await page.keyboard.press('Enter');
+  await expect(popup(page)).toContainText("can't be recovered");
+});
+
+test('sync names the copies it skipped', async ({ page }) => {
+  await page.route('**/api/notes/sync', async (route) => {
+    const r = await route.fetch();
+    const copies = [{ path: 'Meeting Notes copy.md', noteId: 'x', notePath: 'Meeting Notes.md' }];
+    return route.fulfill({ response: r, json: { ...(await r.json()), copies } });
+  });
+  await page.goto('/#/notes');
+  await page.getByText('sync', { exact: true }).click();
+  await expect(toast(page, '1 copy skipped: Meeting Notes copy.md')).toBeVisible();
+});

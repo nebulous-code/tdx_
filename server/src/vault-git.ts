@@ -375,6 +375,7 @@ async function purgeInRepo(gitDir: string, vaultDir: string, gitPath: string): P
 
 export interface VaultGit {
   scheduleSnapshot(): void;
+  snapshotNow(reason: string): Promise<boolean>;
   pause(): void;
   resume(): void;
   enabled(): boolean;
@@ -410,6 +411,11 @@ export function createVaultGit(sqlite: Sqlite): VaultGit {
         void snapshotVault(sqlite, { reason: 'save' });
       }, DEBOUNCE_MS);
       timer.unref();
+    },
+    // Snapshot and wait for it — for when the current files must be in history BEFORE the
+    // caller replaces one. false = they are not (backups off, or the snapshot failed).
+    async snapshotNow(reason) {
+      return (await snapshotVault(sqlite, { reason })) !== null;
     },
     pause() {
       suspended = true;

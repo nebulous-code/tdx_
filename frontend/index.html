@@ -215,6 +215,31 @@
     </div>
   </div>
 
+  <!-- a note save refused because the file changed on disk (store.saveNote → 412); Enter is inert.
+       Each label sits in ONE span: .btn is a flex row with a gap, which would split a bare <u>
+       from the rest of its word. -->
+  <div v-if="staleState" class="overlay" @click.self="resolveStale('cancel')" style="z-index:10005;">
+    <div class="modal stale-modal" role="dialog" aria-modal="true" data-testid="stale-popup">
+      <div class="modal-head">"{{ staleState.title }}" changed on disk</div>
+      <div class="modal-body">
+        <p>It was edited somewhere else after you opened it. Your changes haven't been saved yet.</p>
+        <dl>
+          <dt>Overwrite</dt>
+          <dd v-if="staleState.historyEnabled">keep yours; the other version stays in this note's history</dd>
+          <dd v-else>keep yours; the other version can't be recovered</dd>
+          <dt>Save as new note</dt><dd>keep both, as two notes</dd>
+          <dt>Discard</dt><dd>drop yours and load the other</dd>
+        </dl>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" @click="resolveStale('cancel')">Cancel ⎋</button>
+        <button class="btn" @click="resolveStale('discard')"><span><u>D</u>iscard</span></button>
+        <button class="btn" @click="resolveStale('copy')"><span><u>S</u>ave as new note</span></button>
+        <button class="btn" @click="resolveStale('overwrite')"><span><u>O</u>verwrite</span></button>
+      </div>
+    </div>
+  </div>
+
   <!-- app-styled prompt (store.askPrompt) -->
   <div v-if="promptState" class="overlay" @click.self="resolvePrompt(false)" style="z-index:10005;">
     <div class="modal" style="max-width:380px;">
@@ -311,6 +336,7 @@ const app = createApp({
     sortOpen: false,
     labelModal: null,
     confirmState: null,   // { msg, resolve } for store.askConfirm
+    staleState: null,     // { title, historyEnabled, openedAt, resolve } for a refused note save
     choiceState: null,    // { msg, resolve } for store.askChoice (cancel/no/yes; Enter inert)
     promptState: null,    // { label, value, resolve } for store.askPrompt
     loaded: false,   // true once we've successfully loaded server state; gates writes
@@ -503,6 +529,16 @@ const app = createApp({
     },
     resolveConfirm(v){ if(this.confirmState){ const r=this.confirmState.resolve; this.confirmState=null; r(v); } },
     resolveChoice(v){ if(this.choiceState){ const r=this.choiceState.resolve; this.choiceState=null; r(v); } },
+    askStale(title, historyEnabled){
+      // the editor behind keeps focus otherwise, and would take the popup's keys as typing
+      const a=document.activeElement; if(a && a.blur) a.blur();
+      return new Promise((res)=>{ this.staleState={ title, historyEnabled, openedAt:Date.now(), resolve:res }; });
+    },
+    fileStamp(){   // local "YYYY-MM-DD HHMM", safe in a filename
+      const d=new Date(), p=(x)=>String(x).padStart(2,'0');
+      return Rec.ymd(d)+' '+p(d.getHours())+p(d.getMinutes());
+    },
+    resolveStale(v){ if(this.staleState){ const r=this.staleState.resolve; this.staleState=null; r(v); } },
     resolvePrompt(ok){
       if(!this.promptState) return;
       const r=this.promptState.resolve;
@@ -548,6 +584,18 @@ const app = createApp({
         else if(k==='n'){ e.preventDefault(); this.resolveChoice('no'); }
         else if(e.key==='Escape'){ e.preventDefault(); this.resolveChoice('cancel'); }
         else if(e.key==='Enter'){ e.preventDefault(); }   // inert by design
+        return;
+      }
+      if(this.staleState){
+        // o / s / d decide, Esc cancels, Enter is inert. Letters are ignored for the first half
+        // second: Esc saves from insert mode and `o`/`d` are editor keys, so one typed right after
+        // it would otherwise land here and throw the edits away.
+        e.stopImmediatePropagation();
+        if(e.ctrlKey||e.metaKey||e.altKey) return;
+        e.preventDefault();
+        if(e.key==='Escape'){ if(!e.repeat) this.resolveStale('cancel'); return; }
+        const pick={ o:'overwrite', s:'copy', d:'discard' }[(e.key||'').toLowerCase()];
+        if(pick && !e.repeat && Date.now()-this.staleState.openedAt > 500) this.resolveStale(pick);
         return;
       }
       if(this.promptState) return;   // the prompt input handles its own enter/esc
@@ -1432,19 +1480,41 @@ const app = createApp({
       }catch(e){ this.store.toast('offline — note not loaded'); }
       return null;
     };
-    // returns the saved note (needs the body, not just ok) — POST creates, PUT updates
+    // returns the note to show now (needs the body, not just ok) — POST creates, PUT updates.
+    // n.bodyHash is the body the editor opened with: if the file has changed since, the server
+    // refuses (412) and the popup asks. The result then carries `conflict`: 'overwrite' (saved),
+    // 'copy' (a NEW note holding the edits) or 'discard' (the version on disk). Null = not saved,
+    // whether it failed or the popup was cancelled; the caller keeps its edits.
     this.store.saveNote = async (n) => {
-      const method = n.id ? 'PUT' : 'POST';
+      const send = (method, url, title, hash) => fetch(url, { method, credentials:'include',
+        headers:{ 'Content-Type':'application/json', ...(hash ? { 'If-Match':'"'+hash+'"' } : {}) },
+        body: JSON.stringify({ title, body:n.body, folderId:n.folderId, reviewAt:n.reviewAt, labels:n.labels }) });
       const url = n.id ? '/api/notes/'+n.id : '/api/notes';
+      let conflict = null;
       try{
-        const r = await fetch(url, { method, credentials:'include',
-          headers:{ 'Content-Type':'application/json' }, body: JSON.stringify({ title:n.title, body:n.body, folderId:n.folderId, reviewAt:n.reviewAt, labels:n.labels }) });
+        let r = await send(n.id ? 'PUT' : 'POST', url, n.title, n.bodyHash);
+        while(r.status===412){   // a loop: the file can change again while the popup is open
+          const { current, historyEnabled } = await r.json();
+          conflict = await this.askStale(n.title, historyEnabled);
+          if(conflict==='cancel') return null;
+          if(conflict==='discard') return { ...current, conflict };
+          if(conflict==='copy') r = await send('POST', '/api/notes', n.title+' (tdx edit '+this.fileStamp()+')');
+          else r = await send('PUT', url+'?overwrite=true', n.title, current.bodyHash);
+        }
         if(r.status===401){ this.handleAuthExpired(); return null; }
-        if(r.ok) return await r.json();
-        this.store.toast('save failed ('+r.status+')');
+        if(r.ok){
+          const saved = await r.json();
+          if(conflict==='copy') this.store.notesRev++;   // a new note: the list has to pick it up
+          return conflict ? { ...saved, conflict } : saved;
+        }
+        if(conflict==='overwrite' && r.status===500) this.store.toast('not saved — the other version couldn\'t be put in history first');
+        else this.store.toast('save failed ('+r.status+')');
       }catch(e){ this.store.toast('offline — change not saved'); }
       return null;
     };
+    // what a save that went through the popup did, for the toast
+    this.store.noteSavedMsg = (n) => n.conflict==='copy' ? '✓ saved as "'+n.title+'"'
+      : n.conflict==='discard' ? 'loaded the version on disk' : '✓ saved';
     this.store.deleteNote = (id) => this.apiSend('DELETE', '/api/notes/'+id, null);
     // ---- vault version control (docs/VAULT_VERSION_CONTROL.md) ----
     this.store.getNoteHistory = async (id) => {

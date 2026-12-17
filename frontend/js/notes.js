@@ -115,6 +115,7 @@ window.NotesView = {
     'draft.body'() { if (this.mode === 'normal') this.$nextTick(this.hydrateQueries); },
     mode(v) { if (v === 'normal') this.$nextTick(this.hydrateQueries); },
     // opened from a link chip on a task/event (store.openNote sets this)
+    'store.notesRev'() { this.store.fetchNotes().then((l) => { this.list = l; }); this.refilter(); },
     'store.pendingNoteId'(id) { if (id) { this.store.pendingNoteId = null; this.open(id); } },
     // switching notebooks in the nav closes the open note and drops you in the new folder's list
     // (t_0666). The "discard unsaved changes?" prompt already fired at the setView layer, so if the
@@ -673,29 +674,48 @@ window.NotesView = {
     // the wire payload — labels + reviewAt included, or a save from here would look like a
     // patch that leaves them behind (the drawer sets them; the full editor must too)
     payload(title) {
-      return { id: this.sel?.id, title, body: this.draft.body, folderId: this.draft.folderId,
+      return { id: this.sel?.id, bodyHash: this.sel?.bodyHash, title, body: this.draft.body, folderId: this.draft.folderId,
         reviewAt: this.draft.reviewAt || null, labels: [...this.draft.labels] };
+    },
+    // One save at a time. Each carries the hash the one before it returned, so a quick second
+    // save (two checkbox clicks) isn't taken for an edit made somewhere else.
+    writeDraft() {
+      const id = this.sel.id, round = this._saveRound || 0;
+      const run = async () => {
+        // the note was closed, or the save before this one failed or was cancelled
+        if (!this.sel || this.sel.id !== id || round !== (this._saveRound || 0)) return null;
+        const sent = JSON.stringify(this.draft);
+        const n = await this.store.saveNote(this.payload(this.draft.title.trim() || this.sel.title));
+        if (!n) { this._saveRound = round + 1; return null; }
+        if (!this.sel || this.sel.id !== id) return n;
+        // keep anything changed while the save was on its way; a queued save writes it
+        const keep = !n.conflict && JSON.stringify(this.draft) !== sent;
+        this.sel = n;
+        this.saved = this.seed(n);
+        if (!keep) this.draft = this.seed(n);
+        return n;
+      };
+      const p = (this._saving || Promise.resolve()).then(run);
+      this._saving = p.catch(() => null);
+      return p;
     },
     async persist() {           // quiet save (checkbox toggles); needs an existing note
       if (!this.sel) return;
-      const n = await this.store.saveNote(this.payload(this.draft.title.trim() || this.sel.title));
-      if (n) { this.sel = n; this.draft = this.seed(n); this.saved = this.seed(n); }
+      const n = await this.writeDraft();
+      if (n && n.conflict) this.store.toast(this.store.noteSavedMsg(n));
     },
     async save() {
       const title = this.draft.title.trim();
       // not a create guard any more (the quick-add takes the name up front) — this catches a
       // rename to blank, which would otherwise hand the vault an empty filename
       if (!title) { this.store.toast('a note needs a name'); return; }
-      const n = await this.store.saveNote(this.payload(title));
+      const n = await this.writeDraft();
       if (n) {
-        this.sel = n;
-        this.draft = this.seed(n);
-        this.saved = this.seed(n);
         // an edit can change whether the note still matches the view (labels, review date,
         // folder, title text) — refresh the match set, not just the list
         await Promise.all([this.load(), this.refilter()]);
         this.$nextTick(() => { if (this.$refs.links) this.$refs.links.load(); }); // saving can change content links
-        this.store.toast('✓ saved');
+        this.store.toast(this.store.noteSavedMsg(n));
       }
     },
     async del() {
@@ -759,7 +779,13 @@ window.NotesView = {
     fmtTime(iso) { try { return new Date(iso).toLocaleString(); } catch (e) { return iso; } },
     async sync() {
       const s = await this.store.syncNotes();
-      if (s) { await this.load(); this.store.toast(`synced · ${s.updated} updated · ${s.tombstoned} removed`); }
+      if (!s) return;
+      await this.load();
+      // files that share a note's id are left alone; name them so they aren't silent
+      const c = s.copies || [], more = c.length > 3 ? ` +${c.length - 3} more` : '';
+      const skipped = c.length
+        ? ` · ${c.length} ${c.length === 1 ? 'copy' : 'copies'} skipped: ${c.slice(0, 3).map((x) => x.path).join(', ')}${more}` : '';
+      this.store.toast(`synced · ${s.updated} updated · ${s.tombstoned} removed${skipped}`, c.length ? { duration: 8000 } : undefined);
     },
   },
   template: `

@@ -19,11 +19,14 @@ import {
   NoteSchema,
   NoteSearchQuerySchema,
   NoteSearchResponseSchema,
+  NoteStaleSchema,
   NoteSyncQuerySchema,
   NoteSyncResponseSchema,
+  NoteUpdateQuerySchema,
   NoteUpdateSchema,
   NoteVersionSchema,
 } from '../schemas.js';
+import { PreconditionFailed, checkIfMatch, etag } from '../services/concurrency.js';
 import {
   createNote,
   deleteNote,
@@ -220,25 +223,58 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       preHandler: app.requireWrite,
       schema: {
         summary: 'Update a note',
-        description: 'Partial update (rewrites the `.md` file). Requires **write** scope.',
+        description:
+          'Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you ' +
+          'read as `If-Match`: if the file on disk has a different body by now, nothing is written and ' +
+          'the response is **412** with the note as it is on disk under `current`. To replace that ' +
+          'version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to ' +
+          'version history first.',
         tags: ['Notes'],
         params: IdParamSchema,
+        querystring: NoteUpdateQuerySchema,
         body: NoteUpdateSchema,
-        response: { 200: NoteSchema, 403: ErrorSchema, 404: ErrorSchema },
+        response: {
+          200: NoteSchema,
+          403: ErrorSchema,
+          404: ErrorSchema,
+          412: NoteStaleSchema,
+          500: ErrorSchema,
+        },
       },
     },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       if (await denyAccess(app, request, reply, 'note', id, 'write')) return;
-      const note = await updateNote(
-        app.db,
-        request.user!.id,
-        id,
-        request.body as Parameters<typeof updateNote>[3],
-      );
-      if (!note) return reply.code(404).send({ error: 'not found' });
-      app.vaultGit.scheduleSnapshot(); // debounced commit-on-save
-      return reply.send(note);
+      const owner = request.user!.id;
+      const ifMatch = request.headers['if-match'];
+      try {
+        if ((request.query as { overwrite?: boolean }).overwrite && app.vaultGit.enabled()) {
+          const current = await getNote(app.db, owner, id);
+          if (!current) return reply.code(404).send({ error: 'not found' });
+          checkIfMatch(ifMatch, current.bodyHash); // stale again → ask again, no snapshot
+          if (!(await app.vaultGit.snapshotNow('before overwrite')))
+            return reply
+              .code(500)
+              .send({ error: 'the other version could not be saved to history; nothing changed' });
+        }
+        const note = await updateNote(
+          app.db,
+          owner,
+          id,
+          request.body as Parameters<typeof updateNote>[3],
+          ifMatch,
+        );
+        if (!note) return reply.code(404).send({ error: 'not found' });
+        app.vaultGit.scheduleSnapshot(); // debounced commit-on-save
+        return reply.header('etag', etag(note.bodyHash)).send(note);
+      } catch (err) {
+        if (!(err instanceof PreconditionFailed)) throw err;
+        const current = await getNote(app.db, owner, id);
+        if (!current) return reply.code(404).send({ error: 'not found' });
+        return reply
+          .code(412)
+          .send({ error: 'stale', current, historyEnabled: app.vaultGit.enabled() });
+      }
     },
   );
 

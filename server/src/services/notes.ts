@@ -10,9 +10,10 @@ import path from 'node:path';
 import { sql } from 'kysely';
 import type { DB } from '../db.js';
 import { allocateReadableId, newId } from '../ids.js';
-import { type NoteJson, rowToNote } from '../schemas.js';
+import { type NoteJson, hashText, rowToNote } from '../schemas.js';
 import type { VaultGit } from '../vault-git.js';
 import { abs, vaultBase, vaultRoot } from '../vault.js';
+import { checkIfMatch } from './concurrency.js';
 import { reconcileFolders } from './folders.js';
 import {
   type ExtractedLinks,
@@ -282,11 +283,57 @@ function walkMd(root: string): string[] {
   return out;
 }
 
+export interface NoteCopy {
+  path: string;
+  noteId: string;
+  notePath: string;
+}
 export interface ScanSummary {
   scanned: number;
   updated: number;
   tombstoned: number;
+  copies: NoteCopy[]; // files left alone because another file is the note with their id
 }
+
+function idOnDisk(owner: string, relPath: string): string | null {
+  try {
+    return parseNote(fs.readFileSync(abs(owner, relPath), 'utf8')).id;
+  } catch {
+    return null; // missing or unreadable
+  }
+}
+
+// When several files carry one id, exactly one of them is the note: the file at the row's
+// recorded path if it's still there with that id, else the most recently modified. The rest
+// are copies (a sync conflict, a `cp`) and must not be indexed, or whichever was scanned last
+// would take over the note. `files` need only hold the files about to be scanned: a recorded
+// file that hasn't changed is checked on disk.
+async function findCopies(db: DB, owner: string, files: string[]): Promise<NoteCopy[]> {
+  const byId = new Map<string, string[]>();
+  for (const f of files) {
+    const id = idOnDisk(owner, f);
+    if (id) byId.set(id, [...(byId.get(id) ?? []), f]);
+  }
+  const rows = await db
+    .selectFrom('notes')
+    .select(['id', 'path'])
+    .where('owner_id', '=', owner)
+    .execute();
+  const recorded = new Map(rows.map((r) => [r.id, r.path]));
+  const mtime = (f: string) => fs.statSync(abs(owner, f)).mtimeMs;
+
+  const copies: NoteCopy[] = [];
+  for (const [noteId, paths] of byId) {
+    const home = recorded.get(noteId);
+    const notePath =
+      home && (paths.includes(home) || idOnDisk(owner, home) === noteId)
+        ? home
+        : paths.reduce((a, b) => (mtime(b) > mtime(a) ? b : a));
+    for (const p of paths) if (p !== notePath) copies.push({ path: p, noteId, notePath });
+  }
+  return copies;
+}
+
 export async function scanVault(
   db: DB,
   owner: string,
@@ -302,13 +349,17 @@ export async function scanVault(
     .execute();
   const byPath = new Map(live.map((r) => [r.path, r.mtime]));
 
+  const changed = files.filter((relPath) => {
+    if (mode === 'full') return true;
+    const knownMtime = byPath.get(relPath);
+    return !knownMtime || fs.statSync(abs(owner, relPath)).mtime.toISOString() !== knownMtime;
+  });
+  const copies = await findCopies(db, owner, changed);
+  const isCopy = new Set(copies.map((c) => c.path));
+
   let updated = 0;
-  for (const relPath of files) {
-    if (mode === 'incremental') {
-      const knownMtime = byPath.get(relPath);
-      if (knownMtime && fs.statSync(abs(owner, relPath)).mtime.toISOString() === knownMtime)
-        continue;
-    }
+  for (const relPath of changed) {
+    if (isCopy.has(relPath)) continue;
     await scanFile(db, owner, relPath); // resolves moves (upsert by frontmatter id)
     updated++;
   }
@@ -338,7 +389,7 @@ export async function scanVault(
   }
   // reconcile folder entities from the on-disk dirs + set each note's folder_id
   await reconcileFolders(db, owner);
-  return { scanned: files.length, updated, tombstoned };
+  return { scanned: files.length, updated, tombstoned, copies };
 }
 
 // ---- file-owning CRUD ------------------------------------------------------
@@ -403,7 +454,8 @@ export async function createNote(
 
 // Editing the title renames the file on disk (identity is the frontmatter id, so
 // links survive). Only the body and the managed `id:`/`review:` lines are rewritten; the rest
-// of the file stays exactly as written.
+// of the file stays exactly as written. `ifMatch` is the bodyHash the caller read: if the body
+// on disk is no longer that, throws PreconditionFailed and writes nothing.
 export async function updateNote(
   db: DB,
   owner: string,
@@ -415,6 +467,7 @@ export async function updateNote(
     reviewAt?: string | null;
     labels?: string[];
   },
+  ifMatch?: string,
 ): Promise<NoteJson | null> {
   const row = await db
     .selectFrom('notes')
@@ -424,8 +477,6 @@ export async function updateNote(
     .executeTakeFirst();
   if (!row || row.tombstoned) return null;
   const oldRel = row.path;
-  const raw = fs.readFileSync(abs(owner, oldRel), 'utf8');
-  const content = editNoteText(raw, { id, body: patch.body, review: patch.reviewAt });
   const wantName =
     patch.title !== undefined ? sanitizeName(patch.title) : path.basename(oldRel, '.md');
   // a folderId change moves the file into that folder's dir (default: keep current dir)
@@ -433,6 +484,10 @@ export async function updateNote(
   if (baseRel === '.') baseRel = '';
   if (patch.folderId !== undefined) baseRel = await folderBaseRel(db, owner, patch.folderId);
   const newRel = uniqueFile(owner, baseRel ? path.join(baseRel, wantName) : wantName, oldRel);
+  // read, check and write with no await in between, so nothing in tdx can slip in
+  const raw = fs.readFileSync(abs(owner, oldRel), 'utf8');
+  checkIfMatch(ifMatch, hashText(parseNote(raw).body));
+  const content = editNoteText(raw, { id, body: patch.body, review: patch.reviewAt });
   // Write content in place, then atomically rename — so a crash never leaves two
   // files sharing one frontmatter id (the old write-new + unlink-old window).
   if (content !== raw) fs.writeFileSync(abs(owner, oldRel), content);

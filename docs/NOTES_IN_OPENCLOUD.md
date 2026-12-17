@@ -100,6 +100,8 @@ The editor sends a hash of the note body it opened with. If the body on disk no 
 - **Save as a new note:** your version becomes a separate note beside the original, for example `Name (tdx edit 2026-12-12 1030).md`, with its own id. The original keeps its id, its links and the text on disk. Its own id rather than the same one, because a second file with the same id wouldn't be visible in tdx until the resolve screen exists.
 - **Discard and refresh:** your edits are dropped and the editor loads the version on disk.
 
+The keys are `o`, `s` and `d`, with Esc to close. Enter does nothing, so a version can't be overwritten by reflex. The letters are ignored for the first half second, because Esc is what saves from the editor and `o` and `d` are editor commands: one typed right after Esc would otherwise land in the popup and could throw the edits away.
+
 Closing the popup without choosing saves nothing and returns to the editor with your edits still there. The next save asks again.
 
 A popup rather than saving a copy automatically, because a conflict needs one decision at the moment it happens, and then it's over. The cost is that the edits exist only in the browser until a choice is made.
@@ -126,6 +128,7 @@ Each of these was reproduced on 2026-12-16 with throwaway files.
 
 - **One bad file no longer stops the scan.** A known note whose file has lost its `id:` line, or two notes whose filenames were swapped, makes the scan fail on the unique-path rule, and every note after it goes unindexed until the file is repaired by hand. A file at a known note's path with no id gets that note's id back, so its links survive. Swapped names are handled as two moves. Any other file that can't be indexed is skipped and named in the scan's result, so the rest of the vault still gets scanned.
 - **A renamed folder is followed.** tdx keeps the old name and path today, and creating a note in that folder fails. Each folder has a marker file, `.tdx-folder.json`, with the folder's id, so a known id at a new path, with the old path gone, is a rename: the row's name, path and parent are updated. This comes before the switch because reorganizing folders outside tdx is expected (decided 2026-12-16).
+- **A missing marker is written again.** If a folder tdx already knows has lost its marker, the scan writes it back from the database, with the same id, color and icon. Otherwise, downloading the space again through a sync client that leaves the markers out would lose them for good, and a later rename outside tdx would lose the folder's color and icon. It isn't written when another folder carries the same id, because that other folder is the original, renamed.
 - **A copied folder gets its own id.** The copy carries the same marker as the original, and today it never shows up as a folder. If the original is still there, the copy's marker is rewritten with a new id.
 - **Links resolve after every file is indexed.** A `[[Name]]` link to a note that hasn't been scanned yet is dropped today, and only a full scan picks it up later. The UI has no full scan. The scan indexes all the files first and resolves links second, and a new or renamed note also connects the links already waiting for its name. One ordinary scan is then enough for a new vault.
 
@@ -133,6 +136,6 @@ The first scan also writes a marker into every folder that lacks one, as well as
 
 ## Change 6. The history repository is packed
 
-Opening a note's history walks every snapshot, and tdx never packs the repository, so each object is its own small file on disk. The first lookup after the disk cache goes cold is slow, and repeats are quick. On a copy of a real repository, packing took under a second, cut the files opened for one lookup from thousands to four, and returned the same history (tested 2026-12-16).
+Opening a note's history walks every snapshot. Unpacked, each object is its own small file on disk, so the first lookup after the disk cache goes cold is slow, and repeats are quick. On a copy of a real repository, packing took under a second, cut the files opened for one lookup from thousands to four, and returned the same history (tested 2026-12-16).
 
 tdx runs `git gc` after the nightly snapshot, inside the same lock as snapshots and purges so they can't collide. Packing deletes no history that a snapshot still reaches.
