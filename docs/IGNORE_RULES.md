@@ -1,6 +1,6 @@
 # Ignore rules for the whole vault
 
-Status: design approved 2026-12-17. Branch: `feat/ignore_rules`. It doesn't depend on `MOVE_BETWEEN_MOUNTS.md`, which is a separate branch.
+Status: design approved 2026-12-17. Branch: `feat/ignore_rules`. `MOVE_BETWEEN_MOUNTS.md` builds on it.
 
 ## Goal
 

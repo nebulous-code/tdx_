@@ -12,6 +12,7 @@ import { DEFAULT_GLYPH, coerceGlyph } from '../glyphs.js'; // a.9 — the picker
 import { allocateReadableId, newId } from '../ids.js';
 import { IgnoredPathError, readMatcher, refuseIgnored } from '../ignore-rules.js';
 import { rowToFolder } from '../schemas.js';
+import { CantMoveError, isCrossMount, refuseMounts } from '../vault-mounts.js';
 import { type VaultProblem, abs, isUnder, problemText, vaultLocked, vaultRoot } from '../vault.js';
 import { checkIfMatch } from './concurrency.js';
 import { catchUp } from './notes.js'; // a cycle, fine: only called at run time
@@ -197,7 +198,14 @@ export const createFolder = vaultLocked(createFolderUnlocked);
 async function moveSubtreePaths(db: DB, owner: string, oldRel: string, newRel: string) {
   if (oldRel === newRel) return;
   await releasePath(db, owner, newRel); // first: a scan after the move would see it half done
-  fs.renameSync(abs(owner, oldRel), abs(owner, newRel));
+  try {
+    fs.renameSync(abs(owner, oldRel), abs(owner, newRel));
+  } catch (err) {
+    if (!isCrossMount(err)) throw err;
+    throw new CantMoveError(
+      `"${path.basename(oldRel)}" can't be moved there, because that is a separate mount. tdx moves single notes between mounts, not folders.`,
+    );
+  }
   const reprefix = (p: string) => (p === oldRel ? newRel : newRel + p.slice(oldRel.length));
   const folders = await db
     .selectFrom('folders')
@@ -286,6 +294,7 @@ async function updateFolderUnlocked(
     }
     const seg = uniqueSeg(owner, baseRel, sanitizeSeg(patch.name ?? row.name), row.path);
     newPath = baseRel ? path.join(baseRel, seg) : seg;
+    if (newPath !== row.path) refuseMounts(owner, row.path);
     await refuseIgnoredSubtree(db, owner, row.path, newPath);
     await moveSubtreePaths(db, owner, row.path, newPath);
   }
@@ -332,6 +341,7 @@ async function deleteFolderUnlocked(
 ): Promise<boolean | 'not-empty'> {
   const row = await currentFolder(db, owner, id);
   if (!row) return false;
+  refuseMounts(owner, row.path);
   const sub = await db
     .selectFrom('folders')
     .select('id')
@@ -349,8 +359,11 @@ async function deleteFolderUnlocked(
   if (sub || note || holdsFiles(owner, row.path)) return 'not-empty';
   try {
     fs.rmSync(abs(owner, row.path), { recursive: true, force: true });
-  } catch {
-    /* dir already gone */
+  } catch (err) {
+    // still there (`force` already allows for one that's gone), so the next scan would bring it back
+    throw new CantMoveError(
+      `"${row.name}" couldn't be deleted: ${problemText(err).split(', ')[0]}.`,
+    );
   }
   await db.deleteFrom('folders').where('id', '=', id).where('owner_id', '=', owner).execute();
   return true;

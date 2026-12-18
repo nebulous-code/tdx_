@@ -1167,6 +1167,7 @@ const app = createApp({
       for(const t of ['tasks','savedQueries','labels','folders','calendars','projects']) for(const id of d[t].deletes) ops.push({ type:t, action:'delete', id });
       if(!ops.length) return;
       this._saving = (this._saving||0)+1;   // applyFolders waits for this
+      let folderRefused = false;
       for(const op of ops){
         const ok = await this.syncOp(op, curr);
         if(ok){
@@ -1177,8 +1178,12 @@ const app = createApp({
         }
         // on failure leave the baseline stale → the next watcher fire retries it.
         else if(ok===null && op.type==='folders') this._unsent = true;   // applyFolders would drop it
+        else if(op.type==='folders') folderRefused = true;
       }
       this._saving--;
+      // a refused rename or move would go on showing, and be sent again with every later change:
+      // get the folders as they are on the server
+      if(folderRefused) await this.store.syncNotes();
     },
     // Capture the pre- AND post-change state of one persist batch as a ring entry (t_0425). Each
     // update keeps a DEEP COPY of the entity's 'before' and 'after' records (records hold arrays — a

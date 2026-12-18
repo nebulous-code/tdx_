@@ -51,7 +51,7 @@ import {
   writeIgnoreSettings,
 } from '../services/vault-settings.js';
 import { autoScan } from '../vault-scan.js';
-import { denyAccess, refusedByRules } from './_access.js';
+import { denyAccess, refusedChange } from './_access.js';
 
 export default async function noteRoutes(app: FastifyInstance): Promise<void> {
   app.post(
@@ -77,7 +77,7 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
           request.body as Parameters<typeof createNote>[2],
         );
       } catch (err) {
-        if (refusedByRules(reply, err)) return;
+        if (refusedChange(reply, err)) return;
         throw err;
       }
       app.vaultGit.scheduleSnapshot(); // debounced commit-on-save (no-op unless backups enabled)
@@ -269,7 +269,8 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
           'the response is **412** with the note as it is on disk under `current`. To replace that ' +
           'version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to ' +
           'version history first. **409** if a rename or move would put the file where the ' +
-          "user's ignore rules would hide it.",
+          "user's ignore rules would hide it, or a move to a folder on another mount can't be done. " +
+          'The note is then unchanged.',
         tags: ['Notes'],
         params: IdParamSchema,
         querystring: NoteUpdateQuerySchema,
@@ -314,7 +315,7 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
         app.vaultGit.scheduleSnapshot(); // debounced commit-on-save
         return reply.header('etag', etag(note.bodyHash)).send(note);
       } catch (err) {
-        if (refusedByRules(reply, err)) return;
+        if (refusedChange(reply, err)) return;
         if (!(err instanceof PreconditionFailed)) throw err;
         const current = await getNote(app.db, owner, id);
         if (!current) return reply.code(404).send({ error: 'not found' });
@@ -456,7 +457,7 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       try {
         note = await unarchiveNote(app.db, app.vaultGit, request.user!.id, id);
       } catch (err) {
-        if (refusedByRules(reply, err)) return;
+        if (refusedChange(reply, err)) return;
         throw err;
       }
       if (!note) return reply.code(404).send({ error: 'not found' });
@@ -489,7 +490,7 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       try {
         await purgeNote(app.db, app.vaultGit, request.user!.id, id);
       } catch (err) {
-        if (refusedByRules(reply, err)) return;
+        if (refusedChange(reply, err)) return;
         throw err;
       }
       return reply.code(204).send();
