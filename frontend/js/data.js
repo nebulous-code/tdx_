@@ -221,10 +221,16 @@
   store.calendarById = (id) => store.calendars.find(c=>c.id===id);
   store.folderById = (id) => store.folders.find(f=>f.id===id);
   store.childFolders = (fid) => store.folders.filter(f=>f.parentId===fid);
+  // Every folder by name, subfolders under their parent, numbers in counting order (2 before 10):
+  // the order for finding one in a list. The sidebar keeps its own, which `m` can rearrange, and so
+  // does store.folders, because a folder's place in it is saved as its position.
+  const byName = new Intl.Collator(undefined, { numeric:true, sensitivity:'base' });
   store.folderTree = () => {
     const out = [];
-    const walk = (f, depth) => { out.push({ f, depth }); store.childFolders(f.id).forEach(c=>walk(c, depth+1)); };
-    store.folders.filter(f=>!f.parentId).forEach(r=>walk(r, 0));
+    const walk = (parentId, depth) => store.folders.filter(f=>(f.parentId||null)===parentId)
+      .sort((a,b)=>byName.compare(a.name, b.name))
+      .forEach(f=>{ out.push({ f, depth }); walk(f.id, depth+1); });
+    walk(null, 0);
     return out;
   };
   store.reparentFolder = (f, parentId) => { f.parentId = parentId || null; };

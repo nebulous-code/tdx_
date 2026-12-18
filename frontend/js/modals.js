@@ -224,10 +224,8 @@ window.FolderModal = {
         </div>
         <div class="field" :class="kbCls('parent')">
           <label>parent</label>
-          <select ref="parent" class="input" v-model="parentId" @focus="kbFocusRow('parent')">
-            <option value="">— none (top level) —</option>
-            <option v-for="({f,depth}) in parentOptions" :key="f.id" :value="f.id">{{ depth ? '↳ ' : '' }}{{ f.name }}</option>
-          </select>
+          <folder-picker ref="parent" :store="store" v-model="parentId" none-value="" none-label="— none (top level) —"
+                         :exclude="ownTree" @focus="kbFocusRow('parent')"></folder-picker>
         </div>
         <div class="field">
           <label>color</label>
@@ -262,12 +260,11 @@ window.FolderModal = {
   },
   computed: {
     colorOptions(){ return ['system', ...this.store.COLORS]; },
-    // tree-ordered folders, excluding self + descendants (no cycles)
-    parentOptions(){
-      const self=this.model.folder;
-      const excluded=new Set();
-      if(self){ const walk=(id)=>{ excluded.add(id); this.store.childFolders(id).forEach(c=>walk(c.id)); }; walk(self.id); }
-      return this.store.folderTree().filter(({f})=>!excluded.has(f.id));
+    // this folder and everything in it: none of them can be its parent (no cycles)
+    ownTree(){
+      const self=this.model.folder, ids=new Set();
+      if(self){ const walk=(id)=>{ ids.add(id); this.store.childFolders(id).forEach(c=>walk(c.id)); }; walk(self.id); }
+      return ids;
     }
   },
   methods: {

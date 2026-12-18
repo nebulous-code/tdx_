@@ -30,6 +30,7 @@ activate action, `Esc` to leave, scroll-into-view, and a document `keydown` list
 A screen declares an ordered list of **rows**; a mixin owns the cursor, the keys, and the
 highlight. A row has **1…N cells**:
 - a plain control (text input, select, button, toggle) is a **1-cell row**;
+- a picker that filters as you type (`folder-picker.js`, the `+ link` box) is also a 1-cell `input` row. Its `focus()` opens the list; down/up move, Enter picks and Esc leaves, both handing the keyboard back to the rows, so Enter there never submits the form;
 - a picker (color swatches, glyph grid) is a **multi-cell row group**.
 
 `j/k` always moves between rows (uniform everywhere — no "you're inside a grid now" mode);

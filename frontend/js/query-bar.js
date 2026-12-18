@@ -67,7 +67,7 @@ window.QueryBar = {
     // the per-app category dimension (Tasks→projects, Events→calendars, Notes→folders)
     catKind(){ return this.store.categoryKind(); },
     catLabel(){ return { project:'projects', calendar:'calendars', folder:'folders' }[this.catKind]; },
-    catItems(){ return this.catKind==='calendar' ? this.store.calendars : this.catKind==='folder' ? this.store.folders : this.store.projects; },
+    catItems(){ return this.catKind==='calendar' ? this.store.calendars : this.catKind==='folder' ? this.store.folderTree().map(({f})=>f) : this.store.projects; },
     // the editable saved view this query belongs to (null on system/seed views or a fresh query)
     updatable(){ return !!this.store.activeSavedQuery(); },
     // canonical group/chip structure — single source for both the template and

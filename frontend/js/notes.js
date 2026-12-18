@@ -852,12 +852,9 @@ window.NotesView = {
              @keydown.enter="save" @keydown.esc.stop.prevent="blurField">
       <div v-if="store.folders.length || store.rootFolder()" class="note-folder-row" :class="navCls('folder')">
         <span class="ev-rl">folder</span>
-        <select ref="folderSel" class="ti" v-model="draft.folderId"
-                @focus="kbFocusRow('folder')" @keydown.esc.stop.prevent="blurField">
-          <!-- null IS the vault root on the wire; the base directory just gives it a name (n.16) -->
-          <option :value="null">{{ baseName }}</option>
-          <option v-for="f in store.folders" :key="f.id" :value="f.id">{{ f.glyph }} {{ f.name }}</option>
-        </select>
+        <!-- null IS the vault root on the wire; the base directory just gives it a name (n.16) -->
+        <folder-picker ref="folderSel" :store="store" v-model="draft.folderId" input-class="ti"
+                       :none-label="baseName" @focus="kbFocusRow('folder')"></folder-picker>
       </div>
       <div v-if="store.sortedLabels().length" class="note-meta-row">
         <span class="ev-rl">labels</span>

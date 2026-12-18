@@ -989,6 +989,23 @@ html, body { overflow-x: hidden; }   /* never let the page scroll wider than the
 /* the keyboard-selected candidate (↓/↑ in the + link picker) — same look as :hover so the mouse
    and the keyboard agree on what "the one you're about to pick" looks like */
 .ev-link-opt.on { background: var(--bg-3); color: var(--amber-hi); }
+/* folder picker: the closed box shows the folder's path over the (empty) input. A path too long for
+   it loses its start, not its end, which says which folder it is: right-to-left puts the cut on the
+   left, and <bdi> keeps the text itself left-to-right. */
+.folder-pick { position: relative; flex: 1; min-width: 0; }
+.folder-pick.kfocus { border-radius: var(--radius); }
+.folder-pick-now { position: absolute; inset: 0; padding: 0 9px; display: flex; align-items: center; pointer-events: none; color: var(--amber-hi); overflow: hidden; white-space: nowrap; }
+.folder-pick-now .fp-name { flex: none; max-width: calc(100% - 20px); overflow: hidden; text-overflow: ellipsis; }
+.folder-pick-now .fp-up { flex: 0 1 auto; min-width: 0; }
+.fp-glyph { flex: none; margin-right: 6px; }
+.fp-up { color: var(--amber-mut); direction: rtl; overflow: hidden; text-overflow: ellipsis; }
+.folder-pick-menu { max-height: 260px; }
+/* in the note drawer the box has half of a two-field row (8px apart): the list takes all of it */
+.row2 .folder-pick-menu { right: auto; width: calc(200% + 8px); }
+.folder-pick-menu .ev-link-opt { display: flex; align-items: baseline; }
+.folder-pick-menu .ev-link-opt .fp-name { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+.folder-pick-menu .ev-link-opt .fp-up { flex: 1 100 0; min-width: 30%; text-align: right; margin-left: 12px; font-size: 11px; }
+.fp-none { padding: 4px 8px; font-size: 12px; }
 
 /* notes screen (D2 2c) */
 .notes { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: hidden; position: relative; }
