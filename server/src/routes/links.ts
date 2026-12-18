@@ -30,8 +30,9 @@ export default async function linkRoutes(app: FastifyInstance): Promise<void> {
       schema: {
         summary: 'Create a link',
         description:
-          'Create an undirected link between two entities (task/event/note). Requires **write** scope; ' +
-          'both endpoints must be visible to the caller. An invalid pairing returns 400.',
+          'Create an undirected link between any two entities (task/event/note), of the same type or not. ' +
+          'Requires **write** scope; both endpoints must be visible to the caller. Linking an entity ' +
+          'to itself returns 400.',
         tags: ['Links'],
         body: LinkCreateSchema,
         response: { 201: LinkResolvedSchema, 400: ErrorSchema, 403: ErrorSchema, 404: ErrorSchema },

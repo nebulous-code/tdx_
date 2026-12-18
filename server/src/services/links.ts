@@ -1,7 +1,8 @@
 // services/links.ts — the generic entity-link graph (D2 §3). Rels are MECHANICAL
 // pair-names: the rel is the alphabetical concept-pair (e.g. 'event-task'), one
 // undirected edge per pair, stored CANONICALLY (alphabetically-first type is t1)
-// so there's no (A,B)/(B,A) duplication. A tiny type registry resolves (type,id)
+// so there's no (A,B)/(B,A) duplication; two of the same type are ordered by id.
+// A same-type link means only "these are related". A tiny type registry resolves (type,id)
 // → a display ref with scoped access. Reconcile-on-read: links whose far endpoint
 // is archived/missing are hidden (archive is soft + reversible, so we don't delete
 // the edge — getLinksFor just skips it, and it returns on unarchive).
@@ -32,23 +33,21 @@ export interface LinkResolved {
 // `note` in 2c is one more entry here + its rels below. Both backing tables carry
 // `title` + `archived`, which is all link resolution needs.
 export const LINKABLE_TYPES: readonly LinkType[] = ['event', 'task', 'note'];
-// Finite, mechanical rel set (alphabetical pair-names) for APP-asserted links.
-// note-note is intentionally absent — same-type note↔note edges are content-only
-// (parsed from [[wikilinks]] into `note_links`), never created through the API.
-const ALLOWED_RELS = new Set(['event-task', 'event-note', 'note-task']);
 
-// Thrown when a pair has no valid rel (same-type, or a pair outside the taxonomy).
+// Thrown when a pair can't be linked: an entity to itself.
 export class InvalidLink extends Error {}
 
-// Canonical ordering: the alphabetically-first type is t1; rel = `${t1}-${t2}`.
+// Canonical ordering: the alphabetically-first type is t1, and within one type the lower id;
+// rel = `${t1}-${t2}`. The unique index on the pair relies on it: without the id half, linking
+// A→B and then B→A would store two edges.
 function canonicalize(
   a: LinkEndpoint,
   b: LinkEndpoint,
 ): { t1: LinkEndpoint; t2: LinkEndpoint; rel: string } {
-  const [t1, t2] = a.type <= b.type ? [a, b] : [b, a];
-  const rel = `${t1.type}-${t2.type}`;
-  if (!ALLOWED_RELS.has(rel)) throw new InvalidLink(`unsupported link: ${rel}`);
-  return { t1, t2, rel };
+  if (a.type === b.type && a.id === b.id) throw new InvalidLink("can't link an item to itself");
+  const aFirst = a.type === b.type ? a.id < b.id : a.type < b.type;
+  const [t1, t2] = aFirst ? [a, b] : [b, a];
+  return { t1, t2, rel: `${t1.type}-${t2.type}` };
 }
 
 // Backing-row fetch (title + archived), branched so Kysely stays fully typed.

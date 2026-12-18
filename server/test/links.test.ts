@@ -68,12 +68,39 @@ test('link is canonical + idempotent regardless of create order', async () => {
   assert.equal(fromTask.json()[0].other.type, 'event');
 });
 
-test('unsupported pairs are rejected (400)', async () => {
-  const t1 = await mkTask('a');
-  const t2 = await mkTask('b');
-  // task-task is outside the taxonomy
-  const res = await j('POST', '/api/links', { aType: 'task', aId: t1, bType: 'task', bId: t2 });
-  assert.equal(res.statusCode, 400);
+test('two items of the same type share one link, whichever side makes it', async () => {
+  const mkNote = async (title: string) =>
+    (await j('POST', '/api/notes', { title, body: 'x' })).json().id as string;
+  for (const [type, make] of [
+    ['task', mkTask],
+    ['event', mkEvent],
+    ['note', mkNote],
+  ] as const) {
+    const a = await make(`${type} a`);
+    const b = await make(`${type} b`);
+    const link = (aId: string, bId: string) =>
+      j('POST', '/api/links', { aType: type, aId, bType: type, bId });
+    const first = await link(a, b);
+    assert.equal(first.statusCode, 201);
+    assert.equal(first.json().rel, `${type}-${type}`);
+    assert.deepEqual(first.json().other, { type, id: b, title: `${type} b` });
+    const back = await link(b, a);
+    assert.equal(back.json().id, first.json().id);
+    assert.equal(back.json().other.id, a);
+
+    // one link, seen from both sides, and gone from both when removed
+    const others = async (id: string) =>
+      (await j('GET', `/api/links?type=${type}&id=${id}`))
+        .json()
+        .map((l: { other: { id: string } }) => l.other.id);
+    assert.deepEqual([await others(a), await others(b)], [[b], [a]]);
+    await j('DELETE', `/api/links/${first.json().id}`);
+    assert.deepEqual([await others(a), await others(b)], [[], []]);
+
+    // never to itself
+    assert.equal((await link(a, a)).statusCode, 400);
+    assert.deepEqual(await others(a), []);
+  }
 });
 
 test('links to an archived endpoint are hidden on read', async () => {

@@ -1,7 +1,7 @@
 /* linked-items.js — D2 2d slice 5: one shared cross-link UI for the task / event /
    note detail views. Shows every link touching the entity as a chip (type + title),
-   click → opens the right entity type, and a "+ link" picker that links any allowed
-   cross-type entity. App-asserted links carry an unlink ✕; links derived from a
+   click → opens the right entity type, and a "+ link" picker that links any other
+   task, event or note. App-asserted links carry an unlink ✕; links derived from a
    note's [[wikilink]] (source:'content') show a ↟ marker instead — edit the note to
    change those. Replaces the per-view minimal pickers. Props: store, type, id. */
 
@@ -21,17 +21,24 @@ window.LinkedItems = {
   emits: ['links', 'pick'],
   data() { return { links: [], query: '', events: [], notes: [], sel: 0 }; },
   computed: {
-    pickTypes() { return ['task', 'event', 'note'].filter((t) => t !== this.type); },
     candidates() {
       const q = this.query.trim().toLowerCase();
       if (!q) return [];
-      const linked = new Set(this.links.map((l) => l.other.id));
-      const out = [];
-      const add = (type, { id, title, readableId }) => { if (!linked.has(id)) out.push({ type, id, title, readableId }); };
-      if (this.type !== 'task') for (const t of this.store.tasks) { if (!t.archived) add('task', t); }
-      if (this.type !== 'event') for (const e of this.events) add('event', e);
-      if (this.type !== 'note') for (const n of this.notes) { if (n.id !== this.id) add('note', n); }
-      return this.store.matchItems(out, q, 8);
+      const skip = new Set([this.id, ...this.links.map((l) => l.other.id)]);
+      const LIMIT = 8;
+      const matches = (type, items) => this.store.matchItems(items.filter((x) => !skip.has(x.id)), q, LIMIT)
+        .map(({ id, title, readableId }) => ({ type, id, title, readableId }));
+      const lists = [matches('task', this.store.tasks.filter((t) => !t.archived)),
+        matches('event', this.events), matches('note', this.notes)];
+      // The types take turns for the places, so a pile of matching tasks can't hide every event and note.
+      const room = lists.map(() => 0);
+      for (let left = LIMIT, more = true; more;) {
+        more = false;
+        lists.forEach((l, i) => { if (left && room[i] < l.length) { room[i]++; left--; more = true; } });
+      }
+      const out = lists.flatMap((l, i) => l.slice(0, room[i]));
+      const id = this.store.asItemId(q), isIt = (c) => !!id && c.readableId === id;   // an exact id leads
+      return [...out.filter(isIt), ...out.filter((c) => !isIt(c))];
     },
   },
   watch: {
@@ -47,8 +54,8 @@ window.LinkedItems = {
     // pull the picker's candidate lists when the user opens the picker (refreshed each
     // focus so newly-created events/notes show up without a reload)
     ensureSources() {
-      if (this.type !== 'event') this.store.fetchEventList().then((e) => { this.events = e; });
-      if (this.type !== 'note') this.store.fetchNotes().then((n) => { this.notes = n; });
+      this.store.fetchEventList().then((e) => { this.events = e; });
+      this.store.fetchNotes().then((n) => { this.notes = n; });
     },
     open(l) {
       const o = l.other;
@@ -97,7 +104,7 @@ window.LinkedItems = {
     </div>
     <div class="link-add">
       <input ref="add" v-model="query" class="ti" :class="{ kfocus: addFocus }" @focus="ensureSources"
-             @keydown="onPickerKey" :placeholder="'＋ link a ' + pickTypes.join(' / ') + '…'">
+             @keydown="onPickerKey" placeholder="＋ link a task / event / note…">
       <div v-if="candidates.length" class="ev-link-menu">
         <div v-for="(c,i) in candidates" :key="c.type + c.id" class="ev-link-opt" :class="{ on: i === sel }"
              @mousedown.prevent="pick(c)" :title="c.title"><span class="lc-type mut">{{ c.type }}</span>{{ c.title }}</div>

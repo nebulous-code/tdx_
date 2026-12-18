@@ -1532,14 +1532,14 @@ const app = createApp({
     this.store.deleteLink = (id) => this.apiSend('DELETE', '/api/links/'+id, null);
     // open the event editor for a given event id (used by the task drawer's linked
     // events) — fetch the full series, then hand it to the global event-detail drawer.
-    this.store.openEvent = async (id) => {
+    this.store.openEvent = (id) => this.store.leaveDrawer(async () => {
       try{
         const res = await fetch('/api/events/'+id, { credentials:'include' });
         if(res.status===401){ this.handleAuthExpired(); return; }
-        if(res.ok) this.store.editEvent(await res.json());
+        if(res.ok) this.store.showEvent(await res.json());   // not editEvent: the guard already ran
         else this.store.toast('event not found');
       }catch(e){ this.store.toast('offline — event not loaded'); }
-    };
+    });
     // ---- notes (D2 2c): file-backed, talked to directly like events/links.
     this.store.fetchNotes = async () => {
       try{
