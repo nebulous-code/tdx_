@@ -116,6 +116,44 @@ test('store: runSearch builds a text-only query (a stray `due:` stays TEXT, neve
   golden('store.runSearch', out);
 });
 
+test('store: runSearch — an id brings that item first, then what mentions it', async () => {
+  const store = freshStore();
+  const asked = [];
+  const it = { type: 'task', id: 'it' };
+  store.runQuery = async (q) => {
+    asked.push(q);
+    return q.includes(' id:') ? [it] : [{ type: 'note', id: 'mentions' }, it];
+  };
+  for (const term of ['t_0042', ' T_42 ', 'id:t_42']) {
+    asked.length = 0;
+    store.searchTerm = term;
+    await store.runSearch();
+    assert.deepEqual(asked, ['type:task,event,note id:t_0042', 'type:task,event,note "t_0042"']);
+    assert.deepEqual(store.searchResults.map((x) => x.id), ['it', 'mentions'], term);
+  }
+});
+
+test('store: asItemId takes task, event and note ids, and nothing else', () => {
+  const store = freshStore();
+  assert.deepEqual(['n_7', 'E_0012', 't_12345', 't_000'].map(store.asItemId), ['n_0007', 'e_0012', 't_12345', 't_0000']);
+  for (const no of ['', 't_', 't42', 'p_0042', 'my t_42', 't_42 x', 'at_42', undefined]) assert.equal(store.asItemId(no), null, String(no));
+});
+
+test('store: matchItems filters by title or id, with the exact id first', () => {
+  const store = freshStore();
+  const items = [
+    { title: 'About t_0042', readableId: 'n_0001' }, { title: 'Alpha', readableId: 't_0420' },
+    { title: 'Beta', readableId: 't_0042' }, { title: 'No id yet', readableId: null },
+  ];
+  const find = (q, n = 8) => store.matchItems(items, q, n).map((x) => x.title);
+  assert.deepEqual(find('t_42'), ['Beta']);
+  assert.deepEqual(find('T_0042', 1), ['Beta']);
+  assert.deepEqual(find('t_0042'), ['Beta', 'About t_0042']);
+  assert.deepEqual(find('t_04'), ['Alpha']);   // still being typed
+  assert.deepEqual(find('ALPHA'), ['Alpha']);
+  assert.deepEqual(find(''), items.map((x) => x.title));
+});
+
 test('store: runSearch — a stale response never overwrites a newer one', async () => {
   const store = freshStore();
   // the first call resolves LAST (a slow keystroke landing after a fast one)

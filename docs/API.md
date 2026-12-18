@@ -296,7 +296,7 @@ Responses: 200
 
 ### `GET /api/notes/search` — Search notes
 
-Full-text search over note titles + bodies. Returns hits with a highlighted snippet.
+Full-text search over note titles + bodies. Returns hits with a highlighted snippet. A note's readable id (`n_0012`) returns that note first, with an empty snippet.
 
 Responses: 200
 

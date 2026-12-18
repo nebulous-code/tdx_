@@ -27,13 +27,11 @@ window.LinkedItems = {
       if (!q) return [];
       const linked = new Set(this.links.map((l) => l.other.id));
       const out = [];
-      const add = (type, id, title) => {
-        if (out.length < 8 && !linked.has(id) && (title || '').toLowerCase().includes(q)) out.push({ type, id, title });
-      };
-      if (this.type !== 'task') for (const t of this.store.tasks) { if (!t.archived) add('task', t.id, t.title); }
-      if (this.type !== 'event') for (const e of this.events) add('event', e.id, e.title);
-      if (this.type !== 'note') for (const n of this.notes) { if (n.id !== this.id) add('note', n.id, n.title); }
-      return out;
+      const add = (type, { id, title, readableId }) => { if (!linked.has(id)) out.push({ type, id, title, readableId }); };
+      if (this.type !== 'task') for (const t of this.store.tasks) { if (!t.archived) add('task', t); }
+      if (this.type !== 'event') for (const e of this.events) add('event', e);
+      if (this.type !== 'note') for (const n of this.notes) { if (n.id !== this.id) add('note', n); }
+      return this.store.matchItems(out, q, 8);
     },
   },
   watch: {
