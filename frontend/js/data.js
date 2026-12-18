@@ -573,14 +573,34 @@
   // find box stays plain text, never a field), AND-ed, over title + body/notes. Backed
   // by the same unified engine as the mixed list (store.runQuery), results land in
   // store.searchResults for the search-list surface. No save, no categories.
+  // The one exception is an item's id: that item comes first, then whatever mentions it.
   store.runSearch = async () => {
     const term = (store.searchTerm||'').trim();
     if(!term){ store.searchResults = []; return; }
     const seq = ++store._searchSeq;
-    const words = term.split(/\s+/).filter(Boolean).map(w => '"'+w.replace(/"/g,'')+'"');
-    const items = await store.runQuery('type:task,event,note '+words.join(' '));
+    const ask = (q) => store.runQuery('type:task,event,note '+q);
+    const id = store.asItemId(term);
+    const words = (id||term).split(/\s+/).filter(Boolean).map(w => '"'+w.replace(/"/g,'')+'"');
+    const [named, items] = await Promise.all([id ? ask('id:'+id) : null, ask(words.join(' '))]);
     if(seq !== store._searchSeq) return;   // a newer keystroke superseded this one
-    store.searchResults = items || [];
+    const first = named || [];
+    store.searchResults = [...first, ...(items||[]).filter(x => !first.some(f => f.id===x.id))];
+  };
+  // The id of a task, event or note, as someone types it: `T_42` and `id:t_42` are 't_0042'.
+  // null for any other text.
+  store.asItemId = (text) => {
+    const m = /^(?:id:)?([ten])_0*(\d+)$/i.exec((text||'').trim());
+    return m ? m[1].toLowerCase()+'_'+m[2].padStart(4,'0') : null;
+  };
+  // Filter [{ title, readableId, … }] for a link picker: by title, or by id as it's being typed.
+  // The item whose id it is exactly comes first, so a full `limit` of others can't push it out.
+  store.matchItems = (items, text, limit) => {
+    const q = (text||'').trim().toLowerCase(), id = store.asItemId(q);
+    const isIt = (x) => !!id && x.readableId===id;   // an item can have no id yet
+    const exact = items.filter(isIt);
+    const rest = items.filter(x => !isIt(x)
+      && ((x.title||'').toLowerCase().includes(q) || (/^[ten]_/.test(q) && (x.readableId||'').startsWith(q))));
+    return [...exact, ...rest].slice(0, limit);
   };
   // Cached (Milestone 1): the filtered+sorted root list is recomputed only when its inputs
   // change (the query/view/sort/completion/health-filter or a task field it reads) — so repeated

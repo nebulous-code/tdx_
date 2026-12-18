@@ -542,13 +542,12 @@ window.NotesView = {
       this.linkMenu = { query: m[1], start: pos - m[0].length, index: 0, items: this.linkCandidates(m[1]) };
     },
     linkCandidates(query) {
-      const q = query.trim().toLowerCase();
       const out = [];
-      const add = (type, id, title, readableId) => { if (out.length < 8 && (title || '').toLowerCase().includes(q)) out.push({ type, id, title, readableId }); };
+      const add = (type, id, title, readableId) => out.push({ type, id, title, readableId });
       for (const t of this.store.tasks) { if (!t.archived) add('task', t.id, t.title, t.readableId); }
       for (const e of this.eventList) add('event', e.id, e.title, e.readableId);
       for (const n of this.list) { if (!this.sel || n.id !== this.sel.id) add('note', n.id, n.title, n.readableId); }
-      return out;
+      return this.store.matchItems(out, query, 8);
     },
     pickLink(item) {
       const m = this.linkMenu;

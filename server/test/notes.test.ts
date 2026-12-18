@@ -98,6 +98,24 @@ test('FTS search matches body words (porter stemming)', async () => {
   assert.ok(hits.json().some((h: { title: string }) => h.title === 'Garden'));
 });
 
+test('searching for a note id finds that note first, then what mentions it', async () => {
+  const note = (await j('POST', '/api/notes', { title: 'Named by id', body: 'plain' })).json();
+  const rid: string = note.readableId;
+  const mention = (
+    await j('POST', '/api/notes', { title: 'Mentions', body: `see ${rid} for more` })
+  ).json();
+  const find = async (q: string) =>
+    (await j('GET', `/api/notes/search?q=${encodeURIComponent(q)}`))
+      .json()
+      .map((h: { id: string }) => h.id);
+  assert.deepEqual(await find(rid), [note.id, mention.id]);
+  assert.equal((await find(rid.toUpperCase().replace(/_0+/, '_')))[0], note.id);
+  assert.deepEqual(await find('n_99999'), []);
+  // deleted, it isn't found by its id either
+  await j('DELETE', `/api/notes/${note.id}`);
+  assert.deepEqual(await find(rid), [mention.id]);
+});
+
 test('delete tombstones: gone from get / list / search, file removed', async () => {
   const note = (
     await j('POST', '/api/notes', { title: 'Ephemeral', body: 'unique-token-xyz' })

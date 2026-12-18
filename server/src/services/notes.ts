@@ -1002,11 +1002,19 @@ export async function notesForQuery(db: DB, owner: string): Promise<NoteForQuery
 export async function searchNotes(db: DB, owner: string, q: string): Promise<NoteSearchHit[]> {
   const match = ftsQuery(q);
   if (!match) return [];
+  // a note's own id (`n_12` is n_0012) finds that note, ahead of any that mention it
+  const id = q.trim().match(/^(?:id:)?(n_\d+)$/i)?.[1];
+  const ref = id ? await resolveReadable(db, owner, id) : null;
+  const named = ref ? await getNote(db, owner, ref.id) : null;
   const res = await sql<{ id: string; title: string; snippet: string }>`
     SELECT note_id AS id, title,
            snippet(notes_fts, 3, '[', ']', '…', 12) AS snippet
     FROM notes_fts
     WHERE owner_id = ${owner} AND notes_fts MATCH ${match}
     LIMIT 50`.execute(db);
-  return res.rows;
+  if (!named) return res.rows;
+  return [
+    { id: named.id, title: named.title, snippet: '' },
+    ...res.rows.filter((r) => r.id !== named.id),
+  ];
 }

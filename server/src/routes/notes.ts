@@ -145,7 +145,8 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       schema: {
         summary: 'Search notes',
         description:
-          'Full-text search over note titles + bodies. Returns hits with a highlighted snippet.',
+          'Full-text search over note titles + bodies. Returns hits with a highlighted snippet. ' +
+          "A note's readable id (`n_0012`) returns that note first, with an empty snippet.",
         tags: ['Notes'],
         querystring: NoteSearchQuerySchema,
         response: { 200: NoteSearchResponseSchema },
