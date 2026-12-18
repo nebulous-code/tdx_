@@ -133,6 +133,29 @@ test('store: runSearch — an id brings that item first, then what mentions it',
   }
 });
 
+test('store: opening an event or note asks before dropping a drawer\'s unsaved edits, once', async () => {
+  const store = freshStore();
+  let dirty = true, answer = false, asked = 0;
+  store.registerDirty(() => dirty);
+  store.askConfirm = async () => { asked++; return answer; };
+  await store.openNoteDrawer('n1');
+  await store.editEvent({ id: 'e1' });
+  assert.deepEqual([asked, !!store.noteDetailOpen, !!store.eventDetailOpen], [2, false, false], 'no → nothing opens');
+  answer = true;
+  await store.openNoteDrawer('n1');
+  assert.deepEqual([asked, store.selectedNoteId, store.noteDetailOpen], [3, 'n1', true]);
+  await store.openNoteDrawer('n1');
+  assert.equal(asked, 3, 'the note already open is not a navigation');
+  // J/K asks itself, then opens through the same openers
+  store.registerListCursor({ rows: () => [1, 2], index: () => 0, go: () => store.openNoteDrawer('n2') });
+  await store.listSwap(1);
+  assert.deepEqual([asked, store.selectedNoteId], [4, 'n2']);
+  // the full note editor's own draft stays put under a drawer, so it doesn't ask
+  dirty = false; store.dirtyCheck = () => true;
+  await store.openNoteDrawer('n3');
+  assert.deepEqual([asked, store.selectedNoteId], [4, 'n3']);
+});
+
 test('store: asItemId takes task, event and note ids, and nothing else', () => {
   const store = freshStore();
   assert.deepEqual(['n_7', 'E_0012', 't_12345', 't_000'].map(store.asItemId), ['n_0007', 'e_0012', 't_12345', 't_0000']);

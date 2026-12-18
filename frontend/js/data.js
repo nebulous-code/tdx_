@@ -809,6 +809,10 @@
   store.registerDirty = (fn) => { store._dirtyCheckers.add(fn); return () => store._dirtyCheckers.delete(fn); };
   store.isAnyDirty = () => {
     try { if(store.dirtyCheck && store.dirtyCheck()) return true; } catch(e){ /* ignore a torn-down checker */ }
+    return store.isDrawerDirty();
+  };
+  // just the drawers: opening one over the full note editor leaves that editor's draft alone
+  store.isDrawerDirty = () => {
     for(const fn of store._dirtyCheckers){ try { if(fn()) return true; } catch(e){ /* ignore */ } }
     return false;
   };
@@ -835,7 +839,15 @@
       const ok = await store.askConfirm('Discard unsaved changes?');
       if(!ok) return;
     }
-    c.go(i);
+    store._leaveAsked = true;   // the list opens the item through a guarded opener: don't ask twice
+    try { c.go(i); } finally { store._leaveAsked = false; }
+  };
+  // selectTask's guard for the event and note drawers: anything that replaces what an open drawer
+  // shows (a link, a calendar chip, a search hit) goes through here, so unsaved edits warn first.
+  store._leaveAsked = false;
+  store.leaveDrawer = (go) => {
+    if(store._leaveAsked || !store.isDrawerDirty() || !store.askConfirm) return go();
+    return store.askConfirm('Discard unsaved changes?').then((ok) => { if(ok) return go(); });
   };
 
   // The mouse equivalent of listSwap: clicking a task (a list row, calendar chip, linked item,
@@ -845,7 +857,7 @@
   store.selectTask = (id) => {
     if(id === store.selectedTaskId){ store.detailOpen = true; return; }   // same task — not a navigation
     const apply = () => { store.selectedTaskId = id; store.detailOpen = true; };
-    if(store.isAnyDirty() && store.askConfirm){
+    if(!store._leaveAsked && store.isAnyDirty() && store.askConfirm){
       store.askConfirm('Discard unsaved changes?').then((ok) => { if(ok) apply(); });
       return;
     }
@@ -919,10 +931,14 @@
   // the three right-hand detail drawers (task / event / note) share the right edge —
   // only one open at a time. Each opener closes the others first via closeDrawers().
   store.closeDrawers = () => { store.detailOpen = false; store.eventDetailOpen = false; store.noteDetailOpen = false; };
-  store.editEvent = (ev) => { store.closeDrawers(); store.editingEvent = ev; store.eventDetailOpen = true; };
+  store.showEvent = (ev) => { store.closeDrawers(); store.editingEvent = ev; store.eventDetailOpen = true; };
+  store.editEvent = (ev) => store.leaveDrawer(() => store.showEvent(ev));
   // open a note's PEEK drawer (metadata + light body edit) in place — does NOT navigate
   // to the full /notes screen (that's `o`, via store.openNote → openNotes + pendingNoteId).
-  store.openNoteDrawer = (id) => { store.closeDrawers(); store.selectedNoteId = id; store.noteDetailOpen = true; };
+  store.openNoteDrawer = (id) => {
+    if(store.noteDetailOpen && id === store.selectedNoteId) return;   // same note — not a navigation
+    return store.leaveDrawer(() => { store.closeDrawers(); store.selectedNoteId = id; store.noteDetailOpen = true; });
+  };
   store.openProjectView = (p) => {
     store.setView({ kind:'project', id:p.id, title:p.name, query:'' });
   };

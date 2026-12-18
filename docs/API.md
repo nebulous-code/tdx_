@@ -210,7 +210,7 @@ Responses: 200, 400, 403, 404
 
 ### `POST /api/links` — Create a link
 
-Create an undirected link between two entities (task/event/note). Requires **write** scope; both endpoints must be visible to the caller. An invalid pairing returns 400.
+Create an undirected link between any two entities (task/event/note), of the same type or not. Requires **write** scope; both endpoints must be visible to the caller. Linking an entity to itself returns 400.
 
 Responses: 201, 400, 403, 404
 

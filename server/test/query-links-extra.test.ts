@@ -407,7 +407,7 @@ async function insertNoteLink(
     .execute();
 }
 
-test('createLink canonicalizes all allowed rels + rejects same-type/self', async () => {
+test('createLink canonicalizes every mixed pair + rejects self', async () => {
   const taskId = await mkTask('a task');
   const eventId = await mkEvent('an event');
   await insertNote('note-1', 'A Note');
@@ -441,16 +441,10 @@ test('createLink canonicalizes all allowed rels + rejects same-type/self', async
   );
   assert.equal(l3.rel, 'event-note');
 
-  // note-note is outside the taxonomy → InvalidLink
-  await insertNote('note-2', 'Second');
-  await assert.rejects(
-    createLink(appCtx.db, ownerId, { type: 'note', id: 'note-1' }, { type: 'note', id: 'note-2' }),
-    /unsupported link: note-note/,
-  );
-  // self/same-type (task-task) likewise rejected
+  // an entity can't link to itself
   await assert.rejects(
     createLink(appCtx.db, ownerId, { type: 'task', id: taskId }, { type: 'task', id: taskId }),
-    /unsupported link: task-task/,
+    /can't link an item to itself/,
   );
 });
 
@@ -679,14 +673,13 @@ test('deleteLink removes the edge (owner-scoped)', async () => {
   await deleteLink(appCtx.db, ownerId, l.id);
 });
 
-test('route: unsupported pair → 400; missing endpoint → 404', async () => {
+test('route: self link → 400; missing endpoint → 404', async () => {
   const t1 = await mkTask('rt a');
-  const t2 = await mkTask('rt b');
   const bad = await j('POST', '/api/links', {
     aType: 'task',
     aId: t1,
     bType: 'task',
-    bId: t2,
+    bId: t1,
   });
   assert.equal(bad.statusCode, 400);
 
