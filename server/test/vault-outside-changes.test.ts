@@ -333,7 +333,7 @@ test('deleting a folder refuses while it holds files tdx does not list', async (
 
 test('a folder whose marker cannot be written is reported and still listed', async () => {
   const v = await vault();
-  fs.mkdirSync(v.at('ReadOnly'));
+  v.write('ReadOnly/n.md', '---\nid: read-only-note\n---\n\nn'); // has its id: nothing to write
   fs.chmodSync(v.at('ReadOnly'), 0o555);
   try {
     const s = await v.scan();
@@ -427,7 +427,7 @@ test('a scan never makes a directory', async () => {
   const v = await vault();
   const f = await createFolder(db, v.o, { name: 'Old' });
   v.mv('Old', 'New');
-  await reconcileFolders(db, v.o, ['Old'], []); // listed before the rename, reached after it
+  await reconcileFolders(db, v.o, ['Old'], [], []); // listed before the rename, reached after it
   assert.deepEqual(fs.readdirSync(v.at('')), ['New']);
   await v.scan();
   assert.equal((await v.folder('New'))!.id, f.id);
@@ -456,7 +456,7 @@ test('a [[Name]] that moves to another note leaves no link to the one before', a
 
 test('the sync response carries the folders and what was skipped', async () => {
   const v = await vault();
-  fs.mkdirSync(v.at('Made outside'));
+  v.write('Made outside/n.md', 'n');
   const r = await app.inject({
     method: 'POST',
     url: '/api/notes/sync?auto=true',

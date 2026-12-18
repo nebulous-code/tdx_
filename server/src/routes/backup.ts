@@ -16,10 +16,31 @@ const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/; // 00:00–23:59
 const LooseObj = (description: string) =>
   Type.Object({}, { additionalProperties: true, description });
 const StatusSchema = LooseObj(
-  'Backup config + health (DB last_* and vault_last_* fields, plus dir probe).',
+  'Backup config + health (DB last_* and vault_last_* fields, vault_skipped: the git repositories ' +
+    'inside the vault the last snapshot left out, as <username>/<path>, plus dir probe).',
 );
 
-function statusPayload(app: FastifyInstance) {
+// The git repositories the last snapshot left out, as vault paths: each starts with the id of
+// the user whose notes it is in, shown as their username.
+async function skippedRepos(app: FastifyInstance, raw: string | null): Promise<string[]> {
+  let paths: string[] = [];
+  try {
+    const v = JSON.parse(raw ?? '[]');
+    if (Array.isArray(v)) paths = v.filter((p) => typeof p === 'string');
+  } catch {
+    return [];
+  }
+  if (!paths.length) return [];
+  const users = await app.db.selectFrom('users').select(['id', 'username']).execute();
+  const names = new Map(users.map((u) => [u.id, u.username]));
+  return paths.map((p) => {
+    const cut = p.indexOf('/');
+    const name = cut > 0 ? names.get(p.slice(0, cut)) : undefined;
+    return name ? `${name}/${p.slice(cut + 1)}` : p;
+  });
+}
+
+async function statusPayload(app: FastifyInstance) {
   const cfg = app.backups.getConfig();
   const probe = app.backups.probeDir(cfg.dir);
   return {
@@ -35,6 +56,8 @@ function statusPayload(app: FastifyInstance) {
     vault_last_status: cfg.vault_last_status,
     vault_last_error: cfg.vault_last_error,
     vault_last_run_at: cfg.vault_last_run_at,
+    // git repositories inside the vault the last snapshot left out: they keep their own history
+    vault_skipped: await skippedRepos(app, cfg.vault_skipped),
     dirOk: probe.ok,
     dirError: probe.ok ? null : probe.error,
     backupCount: probe.ok ? probe.count : 0,
@@ -111,7 +134,7 @@ export default async function backupRoutes(app: FastifyInstance): Promise<void> 
       }
 
       app.backups.updateConfig(patch);
-      return statusPayload(app);
+      return await statusPayload(app);
     },
   );
 
@@ -132,9 +155,9 @@ export default async function backupRoutes(app: FastifyInstance): Promise<void> 
     async (_request, reply) => {
       try {
         const { name } = await app.backups.runBackup();
-        return { ok: true, name, ...statusPayload(app) };
+        return { ok: true, name, ...(await statusPayload(app)) };
       } catch (e) {
-        return reply.code(500).send({ error: (e as Error).message, ...statusPayload(app) });
+        return reply.code(500).send({ error: (e as Error).message, ...(await statusPayload(app)) });
       }
     },
   );

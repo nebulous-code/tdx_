@@ -74,30 +74,26 @@ test('overwriting a newer file saves that version to history first', async () =>
   assert.match(fs.readFileSync(file, 'utf8'), /from tdx/);
 });
 
+// Over the size cap is the one way a note tdx shows is left out of history: one an ignore rule
+// covers isn't shown at all.
 test('a note left out of history is offered as unrecoverable, and can still be overwritten', async () => {
-  const setRules = (rules: object | null) =>
+  const setCap = (maxBytes: number | null) =>
     ctx.sqlite
       .prepare('UPDATE backup_config SET vault_ignore_rules = ? WHERE id = 1')
-      .run(rules && JSON.stringify(rules));
-  const cases = [
-    { globs: ['Ignored*'], maxBytes: null },
-    { globs: [], maxBytes: 5 },
-  ];
-  for (const [i, rules] of cases.entries()) {
-    setRules(rules);
-    await snapshot();
-    const n = (await j('POST', '/api/notes', { title: `Ignored ${i}`, body: 'theirs' })).json();
-    const put = (hash: string, query = '') =>
-      app.inject({
-        method: 'PUT',
-        url: `/api/notes/${n.id}${query}`,
-        headers: { cookie, 'if-match': `"${hash}"` },
-        payload: { body: 'mine' },
-      });
-    assert.equal((await put('old')).json().historyEnabled, false);
-    assert.equal((await put(n.bodyHash, '?overwrite=true')).json().body, 'mine');
-  }
-  setRules(null);
+      .run(JSON.stringify({ maxBytes }));
+  setCap(5);
+  await snapshot();
+  const n = (await j('POST', '/api/notes', { title: 'Too big', body: 'theirs' })).json();
+  const put = (hash: string, query = '') =>
+    app.inject({
+      method: 'PUT',
+      url: `/api/notes/${n.id}${query}`,
+      headers: { cookie, 'if-match': `"${hash}"` },
+      payload: { body: 'mine' },
+    });
+  assert.equal((await put('old')).json().historyEnabled, false);
+  assert.equal((await put(n.bodyHash, '?overwrite=true')).json().body, 'mine');
+  setCap(null);
 });
 
 // ---- Feature A ----

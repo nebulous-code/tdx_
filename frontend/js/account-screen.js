@@ -100,7 +100,7 @@ window.AccountScreen = {
         <div class="acct-sep">notes</div>
         <div class="acct-row" :class="kbCls('notesSettings')" @click="openNotesSettings" style="cursor:pointer;">
           <span class="acct-label">vault</span>
-          <span style="flex:1;" class="mut">archived notes &amp; backup ignore rules</span>
+          <span style="flex:1;" class="mut">archived notes &amp; ignore rules</span>
           <span class="acct-chevron">›</span>
         </div>
 

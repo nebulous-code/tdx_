@@ -27,13 +27,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { BackupConfigTable, Sqlite } from './db.js';
+import { excludeLines, parseGlobs } from './ignore-rules.js';
 import { vaultBase } from './vault.js';
 
 const execFileP = promisify(execFile);
 
 // editor/OS cruft we never want in the snapshot. Written to <gitDir>/info/exclude —
-// repo-local, so no .gitignore lands in the user's vault. User globs (Feature C) are
-// appended to this fixed base.
+// repo-local, so no .gitignore lands in the user's vault. Each user's own rules go above these,
+// so a `!` line can't take one of them back: tdx depends on them.
 const IGNORE = [
   '.obsidian/',
   '.DS_Store',
@@ -57,66 +58,136 @@ export interface Committer {
 export interface CommitResult {
   committed: boolean;
   changed: number;
+  skipped: string[]; // git repositories inside the vault that were left out
 }
 export interface VaultVersion {
   ref: string;
   timestamp: string; // ISO (git author date)
   message: string;
 }
-// Configurable backup ignore (Feature C): user globs appended to IGNORE, plus a size
-// threshold enforced at staging time (info/exclude can't express file size).
-export interface IgnoreRules {
-  globs: string[];
+// What history leaves out besides IGNORE: each user's ignore rules (docs/IGNORE_RULES.md), by
+// owner id, and the server's size cap, enforced at staging time (info/exclude can't express size).
+export interface HistoryRules {
+  byOwner?: Record<string, string[]>;
   maxBytes: number | null;
 }
 
 // ---- ignore rules --------------------------------------------------------
-// Defensive read: the column arrives with migration 013, so tolerate its absence.
-function readIgnoreRules(sqlite: Sqlite): IgnoreRules {
+function readHistoryRules(sqlite: Sqlite): HistoryRules {
+  const byOwner: Record<string, string[]> = {};
+  for (const u of sqlite.prepare('SELECT id, ignore_rules FROM users').all() as {
+    id: string;
+    ignore_rules: string | null;
+  }[])
+    byOwner[u.id] = parseGlobs(u.ignore_rules);
+  let maxBytes: number | null = null;
   try {
     const row = sqlite.prepare('SELECT vault_ignore_rules FROM backup_config WHERE id = 1').get() as
       | { vault_ignore_rules?: string | null }
       | undefined;
-    if (row?.vault_ignore_rules) {
-      const r = JSON.parse(row.vault_ignore_rules);
-      return {
-        globs: Array.isArray(r.globs)
-          ? r.globs.filter(
-              (g: unknown): g is string => typeof g === 'string' && g.trim().length > 0,
-            )
-          : [],
-        maxBytes: typeof r.maxBytes === 'number' && r.maxBytes > 0 ? r.maxBytes : null,
-      };
-    }
+    const m = JSON.parse(row?.vault_ignore_rules ?? 'null')?.maxBytes;
+    if (typeof m === 'number' && m > 0) maxBytes = Math.floor(m);
   } catch {
-    /* column missing (pre-013) or malformed JSON → defaults */
+    /* malformed JSON → no cap */
   }
-  return { globs: [], maxBytes: null };
+  return { byOwner, maxBytes };
 }
 
-// Repo-local ignore = fixed cruft + user globs. `commitVault` rewrites it before every
-// snapshot, so a repo made by an older version gets rules added to IGNORE since.
-export function writeExcludeFile(gitDir: string, rules: IgnoreRules): void {
+// Repo-local ignore = each user's rules, tied to their own folder, then the fixed cruft.
+// `commitVault` rewrites it before every snapshot, so it always follows the current rules.
+export function writeExcludeFile(gitDir: string, rules: HistoryRules): void {
   fs.mkdirSync(path.join(gitDir, 'info'), { recursive: true });
-  fs.writeFileSync(
-    path.join(gitDir, 'info', 'exclude'),
-    `${[...IGNORE, ...rules.globs].join('\n')}\n`,
+  const users = Object.entries(rules.byOwner ?? {}).flatMap(([owner, globs]) =>
+    excludeLines(owner, globs),
   );
+  fs.writeFileSync(path.join(gitDir, 'info', 'exclude'), `${[...users, ...IGNORE].join('\n')}\n`);
 }
 
 // ---- git plumbing --------------------------------------------------------
 // Run git with a detached work-tree: GIT_DIR is the separate repo, GIT_WORK_TREE is
 // the vault. `safe.directory` guards against git's dubious-ownership refusal when the
 // bind-mounted vault is owned by a different uid than the server process.
-async function runGit(args: string[], gitDir: string, workTree: string): Promise<string> {
+async function runGit(
+  args: string[],
+  gitDir: string,
+  workTree: string,
+  input?: string,
+): Promise<string> {
   const gd = path.resolve(gitDir);
   const wt = path.resolve(workTree);
-  const { stdout } = await execFileP('git', ['-c', `safe.directory=${wt}`, ...args], {
+  const run = execFileP('git', ['-c', `safe.directory=${wt}`, ...args], {
     cwd: wt,
     env: { ...process.env, GIT_DIR: gd, GIT_WORK_TREE: wt },
     maxBuffer: 64 * 1024 * 1024,
   });
-  return stdout;
+  if (input !== undefined) run.child.stdin?.end(input);
+  return (await run).stdout;
+}
+
+const nulList = (out: string) => out.split('\0').filter(Boolean);
+
+// Stage the vault for a snapshot, and return the git repositories inside it that were left out.
+// - A file a rule now covers is dropped from the snapshot if history already has it: git keeps
+//   following a tracked file whatever the exclude file says.
+// - A file over the size cap is left out before anything is added, so it is never stored (adding
+//   everything and unstaging the big ones after still wrote them into the repository).
+// - A repository inside the vault is left out. Git can only record a pointer to one, and one with
+//   no commits yet makes `git add` fail, which stopped every snapshot. It keeps its own history.
+async function stageVault(
+  gitDir: string,
+  vaultDir: string,
+  maxBytes: number | null,
+): Promise<string[]> {
+  const ignoredTracked = nulList(
+    await runGit(
+      ['ls-files', '-z', '--cached', '--ignored', '--exclude-standard'],
+      gitDir,
+      vaultDir,
+    ),
+  );
+  if (ignoredTracked.length)
+    await runGit(
+      [
+        'rm',
+        '-r',
+        '-q',
+        '--cached',
+        '--ignore-unmatch',
+        '--pathspec-from-file=-',
+        '--pathspec-file-nul',
+      ],
+      gitDir,
+      vaultDir,
+      ignoredTracked.map((p) => `:(literal)${p}\0`).join(''),
+    );
+
+  const untracked = nulList(
+    await runGit(['ls-files', '-z', '--others', '--exclude-standard'], gitDir, vaultDir),
+  );
+  const tracked = nulList(await runGit(['ls-files', '-z', '--stage'], gitDir, vaultDir));
+  const nested = [
+    ...untracked.filter((p) => p.endsWith('/')).map((p) => p.slice(0, -1)),
+    ...tracked.filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)),
+  ];
+  const tooBig: string[] = [];
+  if (maxBytes != null) {
+    const changed = nulList(await runGit(['ls-files', '-z', '--modified'], gitDir, vaultDir));
+    for (const rel of [...untracked, ...changed]) {
+      if (rel.endsWith('/')) continue;
+      const st = fs.statSync(path.join(vaultDir, rel), { throwIfNoEntry: false });
+      if (st?.isFile() && st.size > maxBytes) tooBig.push(rel);
+    }
+  }
+  const leaveOut = [...nested, ...tooBig];
+  if (!leaveOut.length) await runGit(['add', '-A'], gitDir, vaultDir);
+  else
+    await runGit(
+      ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'],
+      gitDir,
+      vaultDir,
+      ['.', ...leaveOut.map((p) => `:(exclude,literal)${p}`)].map((p) => `${p}\0`).join(''),
+    );
+  return nested;
 }
 
 // Run git against the repo alone (no work-tree) — for object/ref ops (filter, gc, reflog)
@@ -147,43 +218,26 @@ export async function commitVault(opts: {
   committer: Committer;
   reason: string;
   now: string; // ISO timestamp, injected so callers/tests control the commit message
-  ignoreRules?: IgnoreRules;
+  ignoreRules?: HistoryRules;
 }): Promise<CommitResult> {
   const { vaultDir, gitDir, committer, reason, now } = opts;
-  const rules = opts.ignoreRules ?? { globs: [], maxBytes: null };
+  const rules = opts.ignoreRules ?? { maxBytes: null };
 
   // 1. init once (a repo has a HEAD file), then bring the repo-local ignore up to date
   if (!fs.existsSync(path.join(gitDir, 'HEAD')))
     await runGit(['init', '--quiet'], gitDir, vaultDir);
   writeExcludeFile(gitDir, rules);
 
-  // 2. stage the whole tree
-  await runGit(['add', '-A'], gitDir, vaultDir);
+  // 2. stage the tree, leaving out what history mustn't hold (see stageVault)
+  const skipped = await stageVault(gitDir, vaultDir, rules.maxBytes);
 
-  // 3. size threshold (Feature C): unstage any file larger than maxBytes so it never
-  //    enters history. Proactive only — retroactive removal is permanent-delete (purge).
-  if (rules.maxBytes != null) {
-    const staged = (await runGit(['diff', '--cached', '--name-only'], gitDir, vaultDir))
-      .split('\n')
-      .filter(Boolean);
-    for (const rel of staged) {
-      try {
-        const st = fs.statSync(path.join(vaultDir, rel));
-        if (st.isFile() && st.size > rules.maxBytes)
-          await runGit(['reset', '-q', '--', rel], gitDir, vaultDir);
-      } catch {
-        /* file vanished between add and stat — nothing to unstage */
-      }
-    }
-  }
-
-  // 4. skip if nothing is staged. An over-size file left out by step 3 still shows here, as
-  //    untracked (`??`) or unstaged (` M`); counting it would make an empty commit, which fails.
+  // 3. skip if nothing is staged. What was left out still shows here, as untracked (`??`) or
+  //    unstaged (` M`); counting it would make an empty commit, which fails.
   const porcelain = await runGit(['status', '--porcelain'], gitDir, vaultDir);
   const changed = porcelain.split('\n').filter((l) => /^[^ ?]/.test(l)).length;
-  if (changed === 0) return { committed: false, changed: 0 };
+  if (changed === 0) return { committed: false, changed: 0, skipped };
 
-  // 5. commit with an explicit identity (no persistent git config needed)
+  // 4. commit with an explicit identity (no persistent git config needed)
   const msg = `vault snapshot ${now} — ${changed} changed (${reason})`;
   await runGit(
     [
@@ -199,7 +253,7 @@ export async function commitVault(opts: {
     gitDir,
     vaultDir,
   );
-  return { committed: true, changed };
+  return { committed: true, changed, skipped };
 }
 
 // Single-user MVP: attribute history to the sole user. Per-owner attribution when
@@ -210,12 +264,23 @@ function resolveCommitter(sqlite: Sqlite): Committer {
   return { name: 'tdx', email: 'tdx@localhost' };
 }
 
-function recordVault(sqlite: Sqlite, status: string, error: string | null, when: Date): void {
+function recordVault(
+  sqlite: Sqlite,
+  status: string,
+  error: string | null,
+  when: Date,
+  skipped?: string[],
+): void {
   sqlite
     .prepare(
       'UPDATE backup_config SET vault_last_status = ?, vault_last_error = ?, vault_last_run_at = ? WHERE id = 1',
     )
     .run(status, error, when.toISOString());
+  // a failed snapshot didn't get far enough to say, so the last list stands
+  if (skipped)
+    sqlite
+      .prepare('UPDATE backup_config SET vault_skipped = ? WHERE id = 1')
+      .run(JSON.stringify(skipped));
 }
 
 let chain: Promise<unknown> = Promise.resolve(); // module-level mutex serializing snapshots + purges
@@ -239,9 +304,9 @@ export async function snapshotVault(
         committer: resolveCommitter(sqlite),
         reason: opts.reason,
         now: now.toISOString(),
-        ignoreRules: readIgnoreRules(sqlite),
+        ignoreRules: readHistoryRules(sqlite),
       });
-      recordVault(sqlite, 'ok', null, now);
+      recordVault(sqlite, 'ok', null, now, res.skipped);
       return res;
     } catch (e) {
       try {
@@ -300,12 +365,18 @@ async function hasFilterRepo(): Promise<boolean> {
 // (deprecated + slow, but always present and locally testable) behind the same interface.
 // Runs against the repo alone (no work-tree) so it never consults the live vault. Purge is
 // by PATH — generic, so a future attachment path works with zero change.
-async function purgeInRepo(gitDir: string, vaultDir: string, gitPath: string): Promise<void> {
+async function purgeInRepo(
+  gitDir: string,
+  vaultDir: string,
+  gitPath: string,
+  rules: HistoryRules,
+): Promise<void> {
   const gd = path.resolve(gitDir);
   const wt = path.resolve(vaultDir);
   // Flush any pending work-tree state into a commit first: filter-branch refuses to run on a
   // dirty tree, and this also commits the archived note's deletion before we purge its path.
-  await runGit(['add', '-A'], gd, wt);
+  writeExcludeFile(gd, rules);
+  await stageVault(gd, wt, rules.maxBytes);
   if ((await runGit(['status', '--porcelain'], gd, wt)).trim().length > 0) {
     await runGit(
       [
@@ -449,7 +520,7 @@ export function createVaultGit(sqlite: Sqlite): VaultGit {
       const r = repo();
       if (!r) return false;
       const rel = `${owner}/${relPath}`;
-      const { maxBytes } = readIgnoreRules(sqlite);
+      const { maxBytes } = readHistoryRules(sqlite);
       const size = fs.statSync(path.join(r.vaultDir, rel), { throwIfNoEntry: false })?.size ?? 0;
       if (maxBytes != null && size > maxBytes) return false;
       if (!ready(r)) return true; // no repo to ask yet
@@ -510,11 +581,13 @@ export function createVaultGit(sqlite: Sqlite): VaultGit {
       const r = repo();
       if (!r || !ready(r)) return;
       self.pause(); // no debounced snapshot may run mid-rewrite
-      const p = chain.then(() => purgeInRepo(r.gitDir, r.vaultDir, `${owner}/${relPath}`));
+      const p = chain.then(() =>
+        purgeInRepo(r.gitDir, r.vaultDir, `${owner}/${relPath}`, readHistoryRules(sqlite)),
+      );
       chain = p.catch(() => undefined); // keep the mutex alive even if the purge throws
       try {
         await p; // propagate a failure to the caller (route → 500)
-        writeExcludeFile(r.gitDir, readIgnoreRules(sqlite)); // filter-repo may reset repo-local state
+        writeExcludeFile(r.gitDir, readHistoryRules(sqlite)); // filter-repo may reset repo-local state
       } finally {
         self.resume();
       }
@@ -523,7 +596,7 @@ export function createVaultGit(sqlite: Sqlite): VaultGit {
     writeExclude() {
       const r = repo();
       if (!r || !ready(r)) return;
-      writeExcludeFile(r.gitDir, readIgnoreRules(sqlite));
+      writeExcludeFile(r.gitDir, readHistoryRules(sqlite));
     },
   };
   return self;

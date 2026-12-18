@@ -148,9 +148,9 @@ Responses: 204, 403, 404
 
 ### `POST /api/folders` — Create a folder
 
-Create a vault folder (a real directory) to group notes. Requires **write** scope. Renaming later moves the directory and its notes.
+Create a vault folder (a real directory) to group notes. Requires **write** scope. Renaming later moves the directory and its notes. **409** if the user's ignore rules cover the new folder (tdx would hide it).
 
-Responses: 201, 400, 403, 404
+Responses: 201, 400, 403, 404, 409
 
 ### `GET /api/folders/{id}` — Get a folder
 
@@ -158,9 +158,9 @@ Responses: 200, 403, 404
 
 ### `PUT /api/folders/{id}` — Update (or rename/move) a folder
 
-Partial update. Requires **write** scope. A name change moves the directory and re-paths its notes. Honors `If-Match`; a stale write returns **412** with the current entity under `current`.
+Partial update. Requires **write** scope. A name change moves the directory and re-paths its notes. Honors `If-Match`; a stale write returns **412** with the current entity under `current`. **409** if a rename or move would put the folder, or a note in it, where the user's ignore rules would hide it.
 
-Responses: 200, 400, 403, 404, 412
+Responses: 200, 400, 403, 404, 409, 412
 
 ### `DELETE /api/folders/{id}` — Delete a folder
 
@@ -230,9 +230,9 @@ Responses: 204
 
 ### `POST /api/notes` — Create a note
 
-Create a markdown note (writes the `.md` file, then indexes it). Requires **write** scope.
+Create a markdown note (writes the `.md` file, then indexes it). Requires **write** scope. **409** if the user's ignore rules cover the new file (tdx would hide it).
 
-Responses: 201, 400
+Responses: 201, 400, 409
 
 ### `GET /api/notes` — List notes
 
@@ -248,9 +248,9 @@ Responses: 200, 403, 404
 
 ### `PUT /api/notes/{id}` — Update a note
 
-Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you read as `If-Match`: if the file on disk has a different body by now, nothing is written and the response is **412** with the note as it is on disk under `current`. To replace that version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to version history first.
+Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you read as `If-Match`: if the file on disk has a different body by now, nothing is written and the response is **412** with the note as it is on disk under `current`. To replace that version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to version history first. **409** if a rename or move would put the file where the user's ignore rules would hide it.
 
-Responses: 200, 403, 404, 412, 500
+Responses: 200, 403, 404, 409, 412, 500
 
 ### `DELETE /api/notes/{id}` — Delete a note
 
@@ -272,7 +272,7 @@ Responses: 200, 403, 404
 
 ### `DELETE /api/notes/{id}/permanent` — Permanently delete a note
 
-Obliterate every version of the note from git history + hard-delete the record. Irreversible; the note must be archived first. Requires **write** scope.
+Obliterate every version of the note from git history + hard-delete the record. Irreversible; the note must be archived first. Requires **write** scope. **409** for a note hidden by the user's ignore rules: its file is still in place.
 
 Responses: 204, 404, 409
 
@@ -284,7 +284,7 @@ Responses: 200, 403, 404, 409
 
 ### `POST /api/notes/{id}/unarchive` — Restore an archived note
 
-Bring a soft-deleted note back (restores its most recent version). Requires **write** scope.
+Bring a soft-deleted note back (restores its most recent version). Requires **write** scope. **409** if the user's ignore rules cover its file: one still in place comes back by removing the rule, and one restored there would be hidden again.
 
 Responses: 200, 404, 409
 
@@ -306,23 +306,23 @@ Reconcile the DB index with the on-disk vault after external edits (nvim/Obsidia
 
 Responses: 200, 409
 
-### `POST /api/notes/vault/ignore-preview` — Preview vault ignore rules
+### `POST /api/notes/vault/ignore-preview` — Preview ignore rules
 
-Dry run — the vault paths the proposed rules would exclude from the backup. No writes.
-
-Responses: 200
-
-### `GET /api/notes/vault/ignore-rules` — Get vault ignore rules
-
-The user-configured backup ignore globs + size threshold (on top of the fixed cruft list).
+Dry run of proposed rules: how many notes would leave tdx and folders be hidden, what each rule matches, and the paths left alone. Nothing is written.
 
 Responses: 200
 
-### `PUT /api/notes/vault/ignore-rules` — Set vault ignore rules
+### `GET /api/notes/vault/ignore-rules` — Get ignore rules
 
-Persist extra ignore globs + a max file size and rewrite the repo exclude so it applies on the next snapshot. Requires **write** scope.
+The signed-in user's ignore rules: `.gitignore` patterns for what tdx leaves alone in their notes (not shown, not scanned, not kept in history), plus the server-wide history size cap and how many archived notes the rules hide.
 
-Responses: 200, 400
+Responses: 200
+
+### `PUT /api/notes/vault/ignore-rules` — Set ignore rules
+
+Save the signed-in user's ignore rules, in order, then scan their notes so anything the rules now cover leaves tdx (its files untouched). `maxBytes`, the history size cap, is one setting for the server: leave it out, or send it unchanged, unless the user is an admin (**403** otherwise). Requires **write** scope.
+
+Responses: 200, 400, 403
 
 ## Projects
 

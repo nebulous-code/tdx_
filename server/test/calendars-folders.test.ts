@@ -246,6 +246,7 @@ test('folder reparent moves it under the new parent', async () => {
 // the browser sends every field on every save, and validation turns a null parentId into ''
 test('saving a top-level folder with parentId: null leaves its directory alone', async () => {
   fs.mkdirSync(vp('Scanned'), { recursive: true });
+  fs.writeFileSync(vp('Scanned/n.md'), 'n'); // a folder with no notes isn't listed
   await j('POST', '/api/notes/sync', {});
   const row = () =>
     ctx.db

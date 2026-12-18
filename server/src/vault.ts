@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Matcher } from './ignore-rules.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -66,7 +67,9 @@ export interface VaultWalk {
   dirs: string[]; // every subdir, parents before their children
   unreadable: VaultProblem[]; // couldn't be listed or opened: what's inside is unknown, not gone
 }
-export function walkVault(owner: string): VaultWalk {
+// `ignored` is the owner's ignore rules: an ignored folder isn't entered, and an ignored note
+// isn't listed, so the scan never sees either (docs/IGNORE_RULES.md).
+export function walkVault(owner: string, ignored?: Matcher): VaultWalk {
   const root = vaultRoot(owner);
   const out: VaultWalk = { files: [], dirs: [], unreadable: [] };
   const walk = (rel: string) => {
@@ -86,6 +89,8 @@ export function walkVault(owner: string): VaultWalk {
       if (ent.name.startsWith('.')) continue; // skip dotfiles/dirs (e.g. .obsidian)
       if (ent.isSymbolicLink()) continue; // don't follow symlinks out of the vault
       const p = path.join(rel, ent.name);
+      const isNote = ent.isFile() && ent.name.endsWith('.md');
+      if ((ent.isDirectory() || isNote) && ignored?.ignores(p, ent.isDirectory())) continue;
       // a name that isn't UTF-8 comes back altered, so the path leads nowhere
       if (ent.name.includes('\uFFFD') && !fs.existsSync(path.join(root, p))) {
         out.unreadable.push({ path: p, error: 'its name is not valid UTF-8' });
@@ -94,7 +99,7 @@ export function walkVault(owner: string): VaultWalk {
       if (ent.isDirectory()) {
         out.dirs.push(p);
         walk(p);
-      } else if (ent.isFile() && ent.name.endsWith('.md')) out.files.push(p);
+      } else if (isNote) out.files.push(p);
     }
   };
   walk('');

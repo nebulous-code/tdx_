@@ -1309,11 +1309,19 @@ const app = createApp({
           body: body ? JSON.stringify(body) : undefined });
         if(res.status===401){ this.handleAuthExpired(); return false; }
         if(res.ok) return true;
-        // a refused delete says why; "save failed (409)" wouldn't
-        const why = method==='DELETE' && res.status===409 ? (await res.json()).error : null;
-        this.store.toast(why || 'save failed ('+res.status+')', why ? { duration: 5000 } : undefined);
+        // a refusal says why (a folder that isn't empty, a name the ignore rules cover);
+        // "save failed (409)" wouldn't
+        this.store.toast(await this.refusal(res, 'save failed'), { duration: 5000 });
         return res.status>=500 ? null : false;
       }catch(e){ this.store.toast('offline — change not saved'); return null; }
+    },
+    // What to tell someone about a request the server turned down: its reason when it gave one
+    // (a 403 or 409 says why), else what failed and the status
+    async refusal(res, what){
+      if(res.status===403 || res.status===409){
+        try{ const why = (await res.json()).error; if(why) return why; }catch(e){ /* no reason given */ }
+      }
+      return what+' ('+res.status+')';
     },
     async hydrate(){
       try{
@@ -1579,7 +1587,7 @@ const app = createApp({
           return conflict ? { ...saved, conflict } : saved;
         }
         if(conflict==='overwrite' && r.status===500) this.store.toast('not saved — the other version couldn\'t be put in history first');
-        else this.store.toast('save failed ('+r.status+')');
+        else this.store.toast(await this.refusal(r, 'save failed'), { duration: 5000 });
       }catch(e){ this.store.toast('offline — change not saved'); }
       return null;
     };
@@ -1616,32 +1624,34 @@ const app = createApp({
     this.store.unarchiveNote = async (id) => {
       try{ const r = await fetch('/api/notes/'+id+'/unarchive', { method:'POST', credentials:'include' });
         if(r.ok) return await r.json();
-        this.store.toast('restore failed ('+r.status+')');
+        this.store.toast(await this.refusal(r, 'restore failed'), { duration: 5000 });
       }catch(e){ this.store.toast('offline'); } return null;
     };
     this.store.permanentDeleteNote = async (id) => {
       try{ const r = await fetch('/api/notes/'+id+'/permanent', { method:'DELETE', credentials:'include' });
         if(r.ok) return true;
-        this.store.toast('delete failed ('+r.status+')');
+        this.store.toast(await this.refusal(r, 'delete failed'), { duration: 5000 });
       }catch(e){ this.store.toast('offline'); } return false;
     };
     this.store.getIgnoreRules = async () => {
       try{ const r = await fetch('/api/notes/vault/ignore-rules', { credentials:'include' });
         if(r.ok) return await r.json();
-      }catch(e){ /* offline */ } return { globs:[], maxBytes:null };
+      }catch(e){ /* offline */ } return { globs:[], maxBytes:null, hiddenNotes:0 };
     };
     this.store.saveIgnoreRules = async (rules) => {
       try{ const r = await fetch('/api/notes/vault/ignore-rules', { method:'PUT', credentials:'include',
         headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(rules) });
         if(r.ok) return await r.json();
-        this.store.toast('save failed ('+r.status+')');
+        this.store.toast(await this.refusal(r, 'save failed'), { duration: 5000 });
       }catch(e){ this.store.toast('offline'); } return null;
     };
+    // null when it couldn't be worked out: saving goes by it, so it doesn't guess
     this.store.previewIgnoreRules = async (rules) => {
       try{ const r = await fetch('/api/notes/vault/ignore-preview', { method:'POST', credentials:'include',
         headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(rules) });
         if(r.ok) return await r.json();
-      }catch(e){ /* offline */ } return { paths:[], truncated:false };
+        this.store.toast('preview failed ('+r.status+')');
+      }catch(e){ this.store.toast('offline'); } return null;
     };
     this.store.searchNotes = async (q) => {
       try{

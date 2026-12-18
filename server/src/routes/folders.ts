@@ -13,7 +13,7 @@ import {
 } from '../schemas.js';
 import { PreconditionFailed, etag } from '../services/concurrency.js';
 import { createFolder, deleteFolder, getFolder, updateFolder } from '../services/folders.js';
-import { denyAccess, ifMatchOf } from './_access.js';
+import { denyAccess, ifMatchOf, refusedByRules } from './_access.js';
 
 export default async function folderRoutes(app: FastifyInstance): Promise<void> {
   app.post(
@@ -24,10 +24,17 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
         summary: 'Create a folder',
         description:
           'Create a vault folder (a real directory) to group notes. Requires **write** scope. ' +
-          'Renaming later moves the directory and its notes.',
+          "Renaming later moves the directory and its notes. **409** if the user's ignore rules cover " +
+          'the new folder (tdx would hide it).',
         tags: ['Folders'],
         body: FolderCreateSchema,
-        response: { 201: FolderSchema, 400: ErrorSchema, 403: ErrorSchema, 404: ErrorSchema },
+        response: {
+          201: FolderSchema,
+          400: ErrorSchema,
+          403: ErrorSchema,
+          404: ErrorSchema,
+          409: ErrorSchema,
+        },
       },
     },
     async (request, reply) => {
@@ -40,11 +47,17 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
         if (status)
           return reply.code(status).send({ error: status === 404 ? 'not found' : 'forbidden' });
       }
-      const folder = await createFolder(
-        app.db,
-        request.user!.id,
-        request.body as Parameters<typeof createFolder>[2],
-      );
+      let folder: Awaited<ReturnType<typeof createFolder>>;
+      try {
+        folder = await createFolder(
+          app.db,
+          request.user!.id,
+          request.body as Parameters<typeof createFolder>[2],
+        );
+      } catch (err) {
+        if (refusedByRules(reply, err)) return;
+        throw err;
+      }
       return reply.code(201).header('etag', etag(folder.updatedAt)).send(folder);
     },
   );
@@ -77,7 +90,9 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
         summary: 'Update (or rename/move) a folder',
         description:
           'Partial update. Requires **write** scope. A name change moves the directory and re-paths its ' +
-          'notes. Honors `If-Match`; a stale write returns **412** with the current entity under `current`.',
+          'notes. Honors `If-Match`; a stale write returns **412** with the current entity under `current`. ' +
+          "**409** if a rename or move would put the folder, or a note in it, where the user's ignore rules " +
+          'would hide it.',
         tags: ['Folders'],
         params: IdParamSchema,
         body: FolderUpdateSchema,
@@ -86,6 +101,7 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
           400: ErrorSchema,
           403: ErrorSchema,
           404: ErrorSchema,
+          409: ErrorSchema,
           412: ErrorSchema,
         },
       },
@@ -109,6 +125,7 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
             .code(412)
             .send({ error: 'stale', current: await getFolder(app.db, request.user!.id, id) });
         }
+        if (refusedByRules(reply, err)) return;
         throw err;
       }
     },

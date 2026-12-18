@@ -11,6 +11,7 @@ import {
   IdRefParamSchema,
   IgnorePreviewBodySchema,
   IgnorePreviewSchema,
+  IgnoreRulesBodySchema,
   IgnoreRulesSchema,
   NoteCreateSchema,
   NoteHistorySchema,
@@ -44,12 +45,13 @@ import {
   updateNote,
 } from '../services/notes.js';
 import {
+  NotAdminError,
   previewIgnore,
-  readIgnoreRulesForOwner,
-  writeIgnoreRules,
+  readIgnoreSettings,
+  writeIgnoreSettings,
 } from '../services/vault-settings.js';
 import { autoScan } from '../vault-scan.js';
-import { denyAccess } from './_access.js';
+import { denyAccess, refusedByRules } from './_access.js';
 
 export default async function noteRoutes(app: FastifyInstance): Promise<void> {
   app.post(
@@ -59,18 +61,25 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       schema: {
         summary: 'Create a note',
         description:
-          'Create a markdown note (writes the `.md` file, then indexes it). Requires **write** scope.',
+          'Create a markdown note (writes the `.md` file, then indexes it). Requires **write** scope. ' +
+          "**409** if the user's ignore rules cover the new file (tdx would hide it).",
         tags: ['Notes'],
         body: NoteCreateSchema,
-        response: { 201: NoteSchema, 400: ErrorSchema },
+        response: { 201: NoteSchema, 400: ErrorSchema, 409: ErrorSchema },
       },
     },
     async (request, reply) => {
-      const note = await createNote(
-        app.db,
-        request.user!.id,
-        request.body as Parameters<typeof createNote>[2],
-      );
+      let note: Awaited<ReturnType<typeof createNote>>;
+      try {
+        note = await createNote(
+          app.db,
+          request.user!.id,
+          request.body as Parameters<typeof createNote>[2],
+        );
+      } catch (err) {
+        if (refusedByRules(reply, err)) return;
+        throw err;
+      }
       app.vaultGit.scheduleSnapshot(); // debounced commit-on-save (no-op unless backups enabled)
       return reply.code(201).send(note);
     },
@@ -161,20 +170,22 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
     async (request) => listArchived(app.db, request.user!.id),
   );
 
-  // Feature C — configurable backup ignore rules (extra globs + a size threshold).
+  // Each user's ignore rules (docs/IGNORE_RULES.md), and the server's history size cap.
   app.get(
     '/api/notes/vault/ignore-rules',
     {
       preHandler: app.authenticate,
       schema: {
-        summary: 'Get vault ignore rules',
+        summary: 'Get ignore rules',
         description:
-          'The user-configured backup ignore globs + size threshold (on top of the fixed cruft list).',
+          "The signed-in user's ignore rules: `.gitignore` patterns for what tdx leaves alone in their " +
+          'notes (not shown, not scanned, not kept in history), plus the server-wide history size cap ' +
+          'and how many archived notes the rules hide.',
         tags: ['Notes'],
         response: { 200: IgnoreRulesSchema },
       },
     },
-    async () => readIgnoreRulesForOwner(app),
+    async (request) => readIgnoreSettings(app, request.user!.id),
   );
 
   app.put(
@@ -182,16 +193,30 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
     {
       preHandler: app.requireWrite,
       schema: {
-        summary: 'Set vault ignore rules',
+        summary: 'Set ignore rules',
         description:
-          'Persist extra ignore globs + a max file size and rewrite the repo exclude so it applies on the next snapshot. Requires **write** scope.',
+          "Save the signed-in user's ignore rules, in order, then scan their notes so anything the " +
+          'rules now cover leaves tdx (its files untouched). `maxBytes`, the history size cap, is one ' +
+          'setting for the server: leave it out, or send it unchanged, unless the user is an admin ' +
+          '(**403** otherwise). Requires **write** scope.',
         tags: ['Notes'],
-        body: IgnoreRulesSchema,
-        response: { 200: IgnoreRulesSchema, 400: ErrorSchema },
+        body: IgnoreRulesBodySchema,
+        response: { 200: IgnoreRulesSchema, 400: ErrorSchema, 403: ErrorSchema },
       },
     },
-    async (request) =>
-      writeIgnoreRules(app, request.body as { globs: string[]; maxBytes: number | null }),
+    async (request, reply) => {
+      try {
+        return await writeIgnoreSettings(
+          app,
+          request.user!.id,
+          !!request.user!.is_admin,
+          request.body as { globs: string[]; maxBytes?: number | null },
+        );
+      } catch (err) {
+        if (err instanceof NotAdminError) return reply.code(403).send({ error: err.message });
+        throw err;
+      }
+    },
   );
 
   app.post(
@@ -199,16 +224,16 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
     {
       preHandler: app.authenticate,
       schema: {
-        summary: 'Preview vault ignore rules',
+        summary: 'Preview ignore rules',
         description:
-          'Dry run — the vault paths the proposed rules would exclude from the backup. No writes.',
+          'Dry run of proposed rules: how many notes would leave tdx and folders be hidden, what each ' +
+          'rule matches, and the paths left alone. Nothing is written.',
         tags: ['Notes'],
         body: IgnorePreviewBodySchema,
         response: { 200: IgnorePreviewSchema },
       },
     },
-    async (request) =>
-      previewIgnore(request.user!.id, request.body as { globs: string[]; maxBytes: number | null }),
+    async (request) => previewIgnore(app.db, request.user!.id, request.body as { globs: string[] }),
   );
 
   app.get(
@@ -243,7 +268,8 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
           'read as `If-Match`: if the file on disk has a different body by now, nothing is written and ' +
           'the response is **412** with the note as it is on disk under `current`. To replace that ' +
           'version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to ' +
-          'version history first.',
+          'version history first. **409** if a rename or move would put the file where the ' +
+          "user's ignore rules would hide it.",
         tags: ['Notes'],
         params: IdParamSchema,
         querystring: NoteUpdateQuerySchema,
@@ -252,6 +278,7 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
           200: NoteSchema,
           403: ErrorSchema,
           404: ErrorSchema,
+          409: ErrorSchema,
           412: NoteStaleSchema,
           500: ErrorSchema,
         },
@@ -287,6 +314,7 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
         app.vaultGit.scheduleSnapshot(); // debounced commit-on-save
         return reply.header('etag', etag(note.bodyHash)).send(note);
       } catch (err) {
+        if (refusedByRules(reply, err)) return;
         if (!(err instanceof PreconditionFailed)) throw err;
         const current = await getNote(app.db, owner, id);
         if (!current) return reply.code(404).send({ error: 'not found' });
@@ -412,7 +440,9 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       schema: {
         summary: 'Restore an archived note',
         description:
-          'Bring a soft-deleted note back (restores its most recent version). Requires **write** scope.',
+          'Bring a soft-deleted note back (restores its most recent version). Requires **write** scope. ' +
+          "**409** if the user's ignore rules cover its file: one still in place comes back by removing " +
+          'the rule, and one restored there would be hidden again.',
         tags: ['Notes'],
         params: IdParamSchema,
         response: { 200: NoteSchema, 404: ErrorSchema, 409: ErrorSchema },
@@ -422,7 +452,13 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       const { id } = request.params as { id: string };
       if (!app.vaultGit.enabled())
         return reply.code(409).send({ error: 'vault backups are disabled' });
-      const note = await unarchiveNote(app.db, app.vaultGit, request.user!.id, id);
+      let note: Awaited<ReturnType<typeof unarchiveNote>>;
+      try {
+        note = await unarchiveNote(app.db, app.vaultGit, request.user!.id, id);
+      } catch (err) {
+        if (refusedByRules(reply, err)) return;
+        throw err;
+      }
       if (!note) return reply.code(404).send({ error: 'not found' });
       return reply.send(note);
     },
@@ -435,7 +471,8 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       schema: {
         summary: 'Permanently delete a note',
         description:
-          'Obliterate every version of the note from git history + hard-delete the record. Irreversible; the note must be archived first. Requires **write** scope.',
+          'Obliterate every version of the note from git history + hard-delete the record. Irreversible; the note must be archived first. Requires **write** scope. ' +
+          "**409** for a note hidden by the user's ignore rules: its file is still in place.",
         tags: ['Notes'],
         params: IdParamSchema,
         response: { 204: Type.Null(), 404: ErrorSchema, 409: ErrorSchema },
@@ -449,7 +486,12 @@ export default async function noteRoutes(app: FastifyInstance): Promise<void> {
       const live = await getNote(app.db, request.user!.id, id);
       if (live)
         return reply.code(409).send({ error: 'archive the note before deleting it permanently' });
-      await purgeNote(app.db, app.vaultGit, request.user!.id, id);
+      try {
+        await purgeNote(app.db, app.vaultGit, request.user!.id, id);
+      } catch (err) {
+        if (refusedByRules(reply, err)) return;
+        throw err;
+      }
       return reply.code(204).send();
     },
   );
