@@ -5071,7 +5071,7 @@
         "tags": [
           "Folders"
         ],
-        "description": "Create a vault folder (a real directory) to group notes. Requires **write** scope. Renaming later moves the directory and its notes.",
+        "description": "Create a vault folder (a real directory) to group notes. Requires **write** scope. Renaming later moves the directory and its notes. **409** if the user's ignore rules cover the new folder (tdx would hide it).",
         "requestBody": {
           "required": true,
           "content": {
@@ -5512,6 +5512,34 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "Error response body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Error response body.",
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "description": "Human-readable error message.",
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "The offending input field, on validation errors.",
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "not found"
+                }
+              }
+            }
           }
         }
       }
@@ -5669,7 +5697,7 @@
         "tags": [
           "Folders"
         ],
-        "description": "Partial update. Requires **write** scope. A name change moves the directory and re-paths its notes. Honors `If-Match`; a stale write returns **412** with the current entity under `current`.",
+        "description": "Partial update. Requires **write** scope. A name change moves the directory and re-paths its notes. Honors `If-Match`; a stale write returns **412** with the current entity under `current`. **409** if a rename or move would put the folder, or a note in it, where the user's ignore rules would hide it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -6089,6 +6117,34 @@
             }
           },
           "404": {
+            "description": "Error response body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Error response body.",
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "description": "Human-readable error message.",
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "The offending input field, on validation errors.",
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "not found"
+                }
+              }
+            }
+          },
+          "409": {
             "description": "Error response body.",
             "content": {
               "application/json": {
@@ -6718,7 +6774,7 @@
         "tags": [
           "Notes"
         ],
-        "description": "Create a markdown note (writes the `.md` file, then indexes it). Requires **write** scope.",
+        "description": "Create a markdown note (writes the `.md` file, then indexes it). Requires **write** scope. **409** if the user's ignore rules cover the new file (tdx would hide it).",
         "requestBody": {
           "required": true,
           "content": {
@@ -6871,6 +6927,34 @@
             }
           },
           "400": {
+            "description": "Error response body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Error response body.",
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "description": "Human-readable error message.",
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "The offending input field, on validation errors.",
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "not found"
+                }
+              }
+            }
+          },
+          "409": {
             "description": "Error response body.",
             "content": {
               "application/json": {
@@ -7300,11 +7384,11 @@
     },
     "/api/notes/vault/ignore-rules": {
       "get": {
-        "summary": "Get vault ignore rules",
+        "summary": "Get ignore rules",
         "tags": [
           "Notes"
         ],
-        "description": "The user-configured backup ignore globs + size threshold (on top of the fixed cruft list).",
+        "description": "The signed-in user's ignore rules: `.gitignore` patterns for what tdx leaves alone in their notes (not shown, not scanned, not kept in history), plus the server-wide history size cap and how many archived notes the rules hide.",
         "responses": {
           "200": {
             "description": "Default Response",
@@ -7314,18 +7398,19 @@
                   "type": "object",
                   "required": [
                     "globs",
-                    "maxBytes"
+                    "maxBytes",
+                    "hiddenNotes"
                   ],
                   "properties": {
                     "globs": {
-                      "description": "Extra ignore globs, appended to the fixed OS/editor-cruft list.",
+                      "description": "`.gitignore` patterns, in order (a `!` line only undoes the lines above it), matched against paths in the user's notes as tdx names them.",
                       "type": "array",
                       "items": {
                         "type": "string"
                       }
                     },
                     "maxBytes": {
-                      "description": "Skip files larger than this many bytes from the backup; null = no cap.",
+                      "description": "Files larger than this many bytes are left out of history (they still show in tdx); null = no cap. One setting for the server.",
                       "anyOf": [
                         {
                           "minimum": 0,
@@ -7335,6 +7420,10 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "hiddenNotes": {
+                      "description": "Archived notes whose files are still there, hidden by these rules.",
+                      "type": "integer"
                     }
                   }
                 }
@@ -7344,11 +7433,11 @@
         }
       },
       "put": {
-        "summary": "Set vault ignore rules",
+        "summary": "Set ignore rules",
         "tags": [
           "Notes"
         ],
-        "description": "Persist extra ignore globs + a max file size and rewrite the repo exclude so it applies on the next snapshot. Requires **write** scope.",
+        "description": "Save the signed-in user's ignore rules, in order, then scan their notes so anything the rules now cover leaves tdx (its files untouched). `maxBytes`, the history size cap, is one setting for the server: leave it out, or send it unchanged, unless the user is an admin (**403** otherwise). Requires **write** scope.",
         "requestBody": {
           "required": true,
           "content": {
@@ -7356,19 +7445,18 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "globs",
-                  "maxBytes"
+                  "globs"
                 ],
                 "properties": {
                   "globs": {
-                    "description": "Extra ignore globs, appended to the fixed OS/editor-cruft list.",
+                    "description": "`.gitignore` patterns, in order (a `!` line only undoes the lines above it), matched against paths in the user's notes as tdx names them.",
                     "type": "array",
                     "items": {
                       "type": "string"
                     }
                   },
                   "maxBytes": {
-                    "description": "Skip files larger than this many bytes from the backup; null = no cap.",
+                    "description": "Admin only, when it changes. Leave it out to keep the current cap.",
                     "anyOf": [
                       {
                         "minimum": 0,
@@ -7393,18 +7481,19 @@
                   "type": "object",
                   "required": [
                     "globs",
-                    "maxBytes"
+                    "maxBytes",
+                    "hiddenNotes"
                   ],
                   "properties": {
                     "globs": {
-                      "description": "Extra ignore globs, appended to the fixed OS/editor-cruft list.",
+                      "description": "`.gitignore` patterns, in order (a `!` line only undoes the lines above it), matched against paths in the user's notes as tdx names them.",
                       "type": "array",
                       "items": {
                         "type": "string"
                       }
                     },
                     "maxBytes": {
-                      "description": "Skip files larger than this many bytes from the backup; null = no cap.",
+                      "description": "Files larger than this many bytes are left out of history (they still show in tdx); null = no cap. One setting for the server.",
                       "anyOf": [
                         {
                           "minimum": 0,
@@ -7414,6 +7503,10 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "hiddenNotes": {
+                      "description": "Archived notes whose files are still there, hidden by these rules.",
+                      "type": "integer"
                     }
                   }
                 }
@@ -7447,17 +7540,45 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Error response body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Error response body.",
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "description": "Human-readable error message.",
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "The offending input field, on validation errors.",
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "not found"
+                }
+              }
+            }
           }
         }
       }
     },
     "/api/notes/vault/ignore-preview": {
       "post": {
-        "summary": "Preview vault ignore rules",
+        "summary": "Preview ignore rules",
         "tags": [
           "Notes"
         ],
-        "description": "Dry run — the vault paths the proposed rules would exclude from the backup. No writes.",
+        "description": "Dry run of proposed rules: how many notes would leave tdx and folders be hidden, what each rule matches, and the paths left alone. Nothing is written.",
         "requestBody": {
           "required": true,
           "content": {
@@ -7465,28 +7586,15 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "globs",
-                  "maxBytes"
+                  "globs"
                 ],
                 "properties": {
                   "globs": {
-                    "description": "Extra ignore globs, appended to the fixed OS/editor-cruft list.",
+                    "description": "`.gitignore` patterns, in order (a `!` line only undoes the lines above it), matched against paths in the user's notes as tdx names them.",
                     "type": "array",
                     "items": {
                       "type": "string"
                     }
-                  },
-                  "maxBytes": {
-                    "description": "Skip files larger than this many bytes from the backup; null = no cap.",
-                    "anyOf": [
-                      {
-                        "minimum": 0,
-                        "type": "integer"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
                   }
                 }
               }
@@ -7501,12 +7609,42 @@
                 "schema": {
                   "type": "object",
                   "required": [
+                    "notes",
+                    "folders",
+                    "rules",
                     "paths",
                     "truncated"
                   ],
                   "properties": {
+                    "notes": {
+                      "description": "Notes in tdx now that the rules would take out.",
+                      "type": "integer"
+                    },
+                    "folders": {
+                      "description": "Folders in tdx now that the rules would hide.",
+                      "type": "integer"
+                    },
+                    "rules": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "pattern",
+                          "matches"
+                        ],
+                        "properties": {
+                          "pattern": {
+                            "type": "string"
+                          },
+                          "matches": {
+                            "description": "Files and folders this rule leaves alone on its own, a folder counted once; for a `!` rule, what it brings back. 0 is worth a look: a renamed folder, or a typo.",
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    },
                     "paths": {
-                      "description": "Vault-relative paths the rules would exclude.",
+                      "description": "What the rules leave alone, a folder (ending in `/`) once rather than its contents.",
                       "type": "array",
                       "items": {
                         "type": "string"
@@ -7709,7 +7847,7 @@
         "tags": [
           "Notes"
         ],
-        "description": "Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you read as `If-Match`: if the file on disk has a different body by now, nothing is written and the response is **412** with the note as it is on disk under `current`. To replace that version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to version history first.",
+        "description": "Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you read as `If-Match`: if the file on disk has a different body by now, nothing is written and the response is **412** with the note as it is on disk under `current`. To replace that version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to version history first. **409** if a rename or move would put the file where the user's ignore rules would hide it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -7907,6 +8045,34 @@
             }
           },
           "404": {
+            "description": "Error response body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Error response body.",
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "description": "Human-readable error message.",
+                      "type": "string"
+                    },
+                    "field": {
+                      "description": "The offending input field, on validation errors.",
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "not found"
+                }
+              }
+            }
+          },
+          "409": {
             "description": "Error response body.",
             "content": {
               "application/json": {
@@ -8612,7 +8778,7 @@
         "tags": [
           "Notes"
         ],
-        "description": "Bring a soft-deleted note back (restores its most recent version). Requires **write** scope.",
+        "description": "Bring a soft-deleted note back (restores its most recent version). Requires **write** scope. **409** if the user's ignore rules cover its file: one still in place comes back by removing the rule, and one restored there would be hidden again.",
         "parameters": [
           {
             "schema": {
@@ -8793,7 +8959,7 @@
         "tags": [
           "Notes"
         ],
-        "description": "Obliterate every version of the note from git history + hard-delete the record. Irreversible; the note must be archived first. Requires **write** scope.",
+        "description": "Obliterate every version of the note from git history + hard-delete the record. Irreversible; the note must be archived first. Requires **write** scope. **409** for a note hidden by the user's ignore rules: its file is still in place.",
         "parameters": [
           {
             "schema": {
@@ -11748,12 +11914,12 @@
         "description": "Current backup schedule + DB/vault health. **Admin only.**",
         "responses": {
           "200": {
-            "description": "Backup config + health (DB last_* and vault_last_* fields, plus dir probe).",
+            "description": "Backup config + health (DB last_* and vault_last_* fields, vault_skipped: the git repositories inside the vault the last snapshot left out, as <username>/<path>, plus dir probe).",
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "description": "Backup config + health (DB last_* and vault_last_* fields, plus dir probe).",
+                  "description": "Backup config + health (DB last_* and vault_last_* fields, vault_skipped: the git repositories inside the vault the last snapshot left out, as <username>/<path>, plus dir probe).",
                   "type": "object",
                   "properties": {}
                 }
@@ -11801,12 +11967,12 @@
         },
         "responses": {
           "200": {
-            "description": "Backup config + health (DB last_* and vault_last_* fields, plus dir probe).",
+            "description": "Backup config + health (DB last_* and vault_last_* fields, vault_skipped: the git repositories inside the vault the last snapshot left out, as <username>/<path>, plus dir probe).",
             "content": {
               "application/json": {
                 "schema": {
                   "additionalProperties": true,
-                  "description": "Backup config + health (DB last_* and vault_last_* fields, plus dir probe).",
+                  "description": "Backup config + health (DB last_* and vault_last_* fields, vault_skipped: the git repositories inside the vault the last snapshot left out, as <username>/<path>, plus dir probe).",
                   "type": "object",
                   "properties": {}
                 }

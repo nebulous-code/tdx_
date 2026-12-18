@@ -88,6 +88,9 @@ window.BackupScreen = {
           <div class="mut">last run: {{ status.last_run_at ? fmtTime(status.last_run_at) + ' (' + status.last_status + ')' : 'never' }}</div>
           <div class="mut">next run: {{ enabled && status.next_run_at ? fmtTime(status.next_run_at) : '—' }}</div>
           <div class="bk-err" v-if="status.last_status === 'error' && status.last_error">last error: {{ status.last_error }}</div>
+          <div class="mut">notes history: {{ status.vault_last_run_at ? 'last snapshot ' + fmtTime(status.vault_last_run_at) + ' (' + status.vault_last_status + ')' : 'no snapshot yet' }}</div>
+          <div class="bk-err" v-if="status.vault_last_status === 'error' && status.vault_last_error">notes history error: {{ status.vault_last_error }}</div>
+          <div class="mut" v-if="status.vault_skipped && status.vault_skipped.length">left out of notes history, as git repositories that keep their own: {{ status.vault_skipped.join(', ') }}</div>
         </div>
 
         <div class="acct-sep">files <span class="mut">({{ files.length }})</span></div>

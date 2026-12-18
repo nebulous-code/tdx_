@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { Kysely, SqliteDialect } from 'kysely';
+import { type ColumnType, Kysely, SqliteDialect } from 'kysely';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -31,6 +31,7 @@ export interface UsersTable {
   fib_sizing: number;
   notes_root_name: string; // the user's name for the vault's base directory ('' = hidden) — n.16
   calendars_all_name: string; // the user's name for the "all calendars" nav row ('' = hidden) — e.10
+  ignore_rules: ColumnType<string, string | undefined, string>; // 016: JSON array of the user's ignore patterns, in order (docs/IGNORE_RULES.md); defaults to []
   is_admin: number;
   created_at: string;
   updated_at: string;
@@ -260,7 +261,8 @@ export interface BackupConfigTable {
   vault_last_status: string | null; // git-vault backup health — 012, distinct from the DB backup's status
   vault_last_error: string | null;
   vault_last_run_at: string | null;
-  vault_ignore_rules: string | null; // 015: JSON { globs: string[], maxBytes: number|null } — Feature C
+  vault_ignore_rules: string | null; // JSON { maxBytes: number|null } — the history size cap (015; globs moved to users in 016)
+  vault_skipped: string | null; // 016: JSON array of git repositories inside the vault the last snapshot left out
 }
 
 export interface Database_ {

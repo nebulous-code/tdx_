@@ -10,6 +10,7 @@ import type { Updateable } from 'kysely';
 import type { DB, FoldersTable } from '../db.js';
 import { DEFAULT_GLYPH, coerceGlyph } from '../glyphs.js'; // a.9 — the picker is the source of truth
 import { allocateReadableId, newId } from '../ids.js';
+import { IgnoredPathError, readMatcher, refuseIgnored } from '../ignore-rules.js';
 import { rowToFolder } from '../schemas.js';
 import { type VaultProblem, abs, isUnder, problemText, vaultLocked, vaultRoot } from '../vault.js';
 import { checkIfMatch } from './concurrency.js';
@@ -160,6 +161,7 @@ async function createFolderUnlocked(db: DB, owner: string, input: FolderCreateIn
   }
   const seg = uniqueSeg(owner, baseRel, sanitizeSeg(input.name));
   const relDir = baseRel ? path.join(baseRel, seg) : seg;
+  await refuseIgnored(db, owner, relDir, true);
   await releasePath(db, owner, relDir);
   fs.mkdirSync(abs(owner, relDir), { recursive: true });
   writeMarker(owner, relDir, { id, color, glyph });
@@ -229,6 +231,34 @@ async function moveSubtreePaths(db: DB, owner: string, oldRel: string, newRel: s
   }
 }
 
+// A folder can't be renamed or moved to where the owner's rules would hide it, or anything in it
+// that tdx shows: the next scan would take those out of tdx.
+async function refuseIgnoredSubtree(db: DB, owner: string, oldRel: string, newRel: string) {
+  if (oldRel === newRel) return;
+  const ignored = await readMatcher(db, owner);
+  const moved = (p: string) => newRel + p.slice(oldRel.length);
+  if (ignored.ignores(newRel, true)) throw new IgnoredPathError(newRel);
+  const inside = (p: string) => p.startsWith(`${oldRel}/`);
+  const folders = await db
+    .selectFrom('folders')
+    .select('path')
+    .where('owner_id', '=', owner)
+    .where('archived', '=', 0)
+    .execute();
+  for (const f of folders)
+    if (inside(f.path) && ignored.ignores(moved(f.path), true))
+      throw new IgnoredPathError(moved(f.path));
+  const notes = await db
+    .selectFrom('notes')
+    .select('path')
+    .where('owner_id', '=', owner)
+    .where('tombstoned', '=', 0)
+    .execute();
+  for (const n of notes)
+    if (inside(n.path) && ignored.ignores(moved(n.path), false))
+      throw new IgnoredPathError(moved(n.path));
+}
+
 async function updateFolderUnlocked(
   db: DB,
   owner: string,
@@ -256,6 +286,7 @@ async function updateFolderUnlocked(
     }
     const seg = uniqueSeg(owner, baseRel, sanitizeSeg(patch.name ?? row.name), row.path);
     newPath = baseRel ? path.join(baseRel, seg) : seg;
+    await refuseIgnoredSubtree(db, owner, row.path, newPath);
     await moveSubtreePaths(db, owner, row.path, newPath);
   }
 
@@ -329,15 +360,17 @@ export const deleteFolder = vaultLocked(deleteFolderUnlocked);
 // Reconcile folder ROWS from the vault dirs, and set each note's folder_id from its path's dir.
 // The id in a dir's marker says which folder it is, so a known id at a new path is a rename.
 // Called by scanVault after files are indexed. `unreadable` dirs couldn't be listed, so folders
-// inside them are left as they are. Returns the folders whose marker couldn't be written.
+// inside them are left as they are. `noteFiles` are the note files the scan found. Returns the
+// folders whose marker couldn't be written.
 export async function reconcileFolders(
   db: DB,
   owner: string,
   walked: string[],
   unreadable: VaultProblem[],
+  noteFiles: string[],
 ): Promise<VaultProblem[]> {
   // indexing takes a while, and a dir can be renamed or deleted in the meantime
-  const dirs = walked.filter((d) => fs.existsSync(abs(owner, d)));
+  const present = walked.filter((d) => fs.existsSync(abs(owner, d)));
   const problems: VaultProblem[] = [];
   // a marker that can't be written doesn't stop the scan: the folder is still known by its path
   const tryWriteMarker = (dir: string, m: Marker) => {
@@ -354,6 +387,7 @@ export async function reconcileFolders(
   const rowByPath = new Map(
     [...rows].sort((a, b) => b.archived - a.archived).map((r) => [r.path, r]),
   );
+  const dirs = foldersToShow(owner, present, noteFiles, unreadable, rows);
   const markers = new Map(dirs.map((d) => [d, readMarker(owner, d)]));
 
   // 1. which folder each dir is
@@ -484,6 +518,38 @@ export async function reconcileFolders(
     }
   }
   return problems;
+}
+
+// A folder with no note anywhere under it is left alone, like an ignored one: no row and no
+// marker (docs/IGNORE_RULES.md, "Folders with no notes"). A synced space can hold many that only
+// keep images or documents, and each would fill the sidebar. A folder tdx already knows stays,
+// told by a row at its path or by its marker (which outlasts a rebuilt database), so one just made
+// in tdx doesn't vanish before anything is put in it, and one deleted and synced back empty
+// returns with its styling. One that can't be read, or holds
+// something that can't, may hold notes. Every folder kept brings the folders above it.
+function foldersToShow(
+  owner: string,
+  present: string[],
+  notes: string[],
+  unreadable: VaultProblem[],
+  rows: { path: string }[],
+): string[] {
+  const keep = new Set<string>();
+  const withParents = (dir: string) => {
+    for (let d = dir; d && d !== '.' && !keep.has(d); d = path.dirname(d)) keep.add(d);
+  };
+  for (const n of notes) withParents(path.dirname(n));
+  const known = new Set(rows.map((r) => r.path));
+  for (const d of present) {
+    if (
+      known.has(d) ||
+      fs.existsSync(abs(owner, path.join(d, MARKER))) ||
+      isUnder(unreadable, d) ||
+      unreadable.some((u) => u.path.startsWith(`${d}/`))
+    )
+      withParents(d);
+  }
+  return present.filter((d) => keep.has(d));
 }
 
 // folder ids are unique across users, so a marker copied from another user's vault can't be used

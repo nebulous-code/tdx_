@@ -744,18 +744,47 @@ export const ArchivedNoteSchema = Type.Object({
   updatedAt: Type.String(),
 });
 export const ArchivedListSchema = Type.Array(ArchivedNoteSchema);
+const IgnoreGlobs = Type.Array(Type.String(), {
+  description:
+    '`.gitignore` patterns, in order (a `!` line only undoes the lines above it), matched against ' +
+    "paths in the user's notes as tdx names them.",
+});
 export const IgnoreRulesSchema = Type.Object({
-  globs: Type.Array(Type.String(), {
-    description: 'Extra ignore globs, appended to the fixed OS/editor-cruft list.',
-  }),
+  globs: IgnoreGlobs,
   maxBytes: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()], {
-    description: 'Skip files larger than this many bytes from the backup; null = no cap.',
+    description:
+      'Files larger than this many bytes are left out of history (they still show in tdx); null = ' +
+      'no cap. One setting for the server.',
+  }),
+  hiddenNotes: Type.Integer({
+    description: 'Archived notes whose files are still there, hidden by these rules.',
   }),
 });
-export const IgnorePreviewBodySchema = IgnoreRulesSchema;
+export const IgnoreRulesBodySchema = Type.Object({
+  globs: IgnoreGlobs,
+  maxBytes: Type.Optional(
+    Type.Union([Type.Integer({ minimum: 0 }), Type.Null()], {
+      description: 'Admin only, when it changes. Leave it out to keep the current cap.',
+    }),
+  ),
+});
+export const IgnorePreviewBodySchema = Type.Object({ globs: IgnoreGlobs });
 export const IgnorePreviewSchema = Type.Object({
+  notes: Type.Integer({ description: 'Notes in tdx now that the rules would take out.' }),
+  folders: Type.Integer({ description: 'Folders in tdx now that the rules would hide.' }),
+  rules: Type.Array(
+    Type.Object({
+      pattern: Type.String(),
+      matches: Type.Integer({
+        description:
+          'Files and folders this rule leaves alone on its own, a folder counted once; for a `!` ' +
+          'rule, what it brings back. 0 is worth a look: a renamed folder, or a typo.',
+      }),
+    }),
+  ),
   paths: Type.Array(Type.String(), {
-    description: 'Vault-relative paths the rules would exclude.',
+    description:
+      'What the rules leave alone, a folder (ending in `/`) once rather than its contents.',
   }),
   truncated: Type.Boolean({ description: 'True if the list was capped.' }),
 });

@@ -10,6 +10,7 @@ import path from 'node:path';
 import { sql } from 'kysely';
 import type { DB } from '../db.js';
 import { allocateReadableId, newId } from '../ids.js';
+import { type Matcher, readMatcher, refuseIgnored } from '../ignore-rules.js';
 import { type NoteJson, hashText, rowToNote } from '../schemas.js';
 import type { VaultGit } from '../vault-git.js';
 import {
@@ -495,7 +496,8 @@ async function scanVaultUnlocked(
       .execute();
   const before = await liveNotes();
   const byPath = new Map(before.map((r) => [r.path, r]));
-  const { files, dirs, unreadable } = walkVault(owner);
+  const ignored = await readMatcher(db, owner);
+  const { files, dirs, unreadable } = walkVault(owner, ignored);
   if (auto && before.length && !files.length) throw new EmptyVaultError();
 
   // Unchanged = the time tdx recorded and the id it recorded. The time alone misses notes that
@@ -535,10 +537,14 @@ async function scanVaultUnlocked(
   }
 
   // deletion detection — runs AFTER indexing so a move (path rewrite) isn't misread
-  // (a copy of another note saved over this one's file: the file is there, this note isn't)
-  for (const r of await liveNotes())
-    if (isCopy.has(r.path) || (!fs.existsSync(abs(owner, r.path)) && !isUnder(unreadable, r.path)))
+  // (a copy of another note saved over this one's file: the file is there, this note isn't).
+  // A note the ignore rules now cover leaves the same way, its file untouched: the id in the
+  // file brings it back if the rule goes.
+  for (const r of await liveNotes()) {
+    const gone = !fs.existsSync(abs(owner, r.path)) || ignored.ignores(r.path, false);
+    if (isCopy.has(r.path) || (gone && !isUnder(unreadable, r.path)))
       await tombstone(db, owner, r.id);
+  }
 
   // links go last, when every note they can point at is there and the deleted ones aren't. Names
   // that now mean another note also cover two notes with one name, when the first one goes.
@@ -555,7 +561,7 @@ async function scanVaultUnlocked(
   const tombstoned = before.filter((r) => !left.has(r.id)).length;
 
   // reconcile folder entities from the on-disk dirs + set each note's folder_id
-  skipped.push(...(await reconcileFolders(db, owner, dirs, unreadable)));
+  skipped.push(...(await reconcileFolders(db, owner, dirs, unreadable, files)));
   return { scanned: files.length, updated: indexed.length, tombstoned, copies, skipped };
 }
 
@@ -603,6 +609,7 @@ async function createNoteUnlocked(
   const baseRel = await folderBaseRel(db, owner, input.folderId);
   const name = sanitizeName(input.title);
   const relPath = uniqueFile(owner, baseRel ? path.join(baseRel, name) : name);
+  await refuseIgnored(db, owner, relPath, false);
   const frontmatter = input.reviewAt ? { review: input.reviewAt } : undefined;
   fs.writeFileSync(abs(owner, relPath), serializeNote({ id, body: input.body ?? '', frontmatter }));
   const note = (await relinking(db, owner, () => scanFile(db, owner, relPath)))!;
@@ -657,6 +664,7 @@ async function updateNoteUnlocked(
   if (baseRel === '.') baseRel = '';
   if (patch.folderId !== undefined) baseRel = await folderBaseRel(db, owner, patch.folderId);
   const newRel = uniqueFile(owner, baseRel ? path.join(baseRel, wantName) : wantName, oldRel);
+  if (newRel !== oldRel) await refuseIgnored(db, owner, newRel, false);
   // read, check and write with no await in between, so nothing in tdx can slip in
   const raw = fs.readFileSync(abs(owner, oldRel), 'utf8');
   checkIfMatch(ifMatch, hashText(parseNote(raw).body));
@@ -748,15 +756,44 @@ export interface ArchivedNote {
   updatedAt: string;
 }
 
-// Feature B — the archive: soft-deleted (tombstoned) notes, recoverable from git history.
-export async function listArchived(db: DB, owner: string): Promise<ArchivedNote[]> {
-  const rows = await db
+// An archived note whose file is still there, left alone by the owner's ignore rules. It isn't a
+// deleted note: the archive doesn't list it, and it can't be restored or deleted from there,
+// because its file is in place (docs/IGNORE_RULES.md). Removing the rule brings it back.
+function hiddenByRules(owner: string, ignored: Matcher, relPath: string): boolean {
+  return ignored.ignores(relPath, false) && fs.existsSync(abs(owner, relPath));
+}
+
+async function archivedRows(db: DB, owner: string) {
+  return db
     .selectFrom('notes')
     .select(['id', 'title', 'path', 'readable_id', 'updated_at'])
     .where('owner_id', '=', owner)
     .where('tombstoned', '=', 1)
     .orderBy('updated_at', 'desc')
     .execute();
+}
+
+export async function countHiddenNotes(db: DB, owner: string, ignored: Matcher): Promise<number> {
+  return (await archivedRows(db, owner)).filter((r) => hiddenByRules(owner, ignored, r.path))
+    .length;
+}
+
+export class HiddenNoteError extends Error {
+  constructor() {
+    super('this note is hidden by your ignore rules: remove the rule to bring it back');
+  }
+}
+
+async function refuseHidden(db: DB, owner: string, relPath: string): Promise<void> {
+  if (hiddenByRules(owner, await readMatcher(db, owner), relPath)) throw new HiddenNoteError();
+}
+
+// Feature B — the archive: soft-deleted (tombstoned) notes, recoverable from git history.
+export async function listArchived(db: DB, owner: string): Promise<ArchivedNote[]> {
+  const ignored = await readMatcher(db, owner);
+  const rows = (await archivedRows(db, owner)).filter(
+    (r) => !hiddenByRules(owner, ignored, r.path),
+  );
   return rows.map((r) => ({
     id: r.id,
     title: r.title,
@@ -776,6 +813,8 @@ export async function unarchiveNote(
 ): Promise<NoteJson | null> {
   const row = await noteRow(db, owner, id);
   if (!row || !row.tombstoned) return null;
+  await refuseHidden(db, owner, row.path);
+  await refuseIgnored(db, owner, row.path, false); // restored there, the next scan would hide it
   const ref =
     (await lastRefWithId(vaultGit, owner, row.path, id)) ??
     (await vaultGit.lastLiveRef(owner, row.path)); // committed before it had an id
@@ -809,6 +848,7 @@ export async function purgeNote(
 ): Promise<boolean> {
   const row = await noteRow(db, owner, id);
   if (!row) return false;
+  if (row.tombstoned) await refuseHidden(db, owner, row.path);
   await vaultGit.purgePath(owner, row.path); // history rewrite + gc (commit loop paused)
   await sql`DELETE FROM notes_fts WHERE note_id = ${id}`.execute(db);
   await db

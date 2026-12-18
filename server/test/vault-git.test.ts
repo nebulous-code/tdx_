@@ -123,7 +123,7 @@ test('commitVault: the sync client’s files are ignored, also in a repo made be
   );
 });
 
-test('commitVault: size threshold unstages an over-size file (Feature C)', async () => {
+test('commitVault: an over-size file is never stored, not even as an unused object', async () => {
   const vaultDir = mkTmp('tdx-vault-');
   const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');
   fs.mkdirSync(path.join(vaultDir, 'owner1'), { recursive: true });
@@ -135,45 +135,101 @@ test('commitVault: size threshold unstages an over-size file (Feature C)', async
     committer,
     reason: 'test',
     now: 't',
-    ignoreRules: { globs: [], maxBytes: 10 },
+    ignoreRules: { maxBytes: 10 },
   });
   assert.equal(res.committed, true);
   const tracked = git(gitDir, ['ls-files']);
   assert.ok(tracked.includes('owner1/small.md'));
   assert.ok(!tracked.includes('owner1/big.md')); // over the 10-byte cap → never committed
+  // and never written into the repository either (adding first and unstaging after did that)
+  const blob = git(gitDir, ['hash-object', path.join(vaultDir, 'owner1', 'big.md')]).trim();
+  assert.throws(() => git(gitDir, ['cat-file', '-e', blob]));
 });
 
 test('commitVault: an over-size file with nothing else changed is a clean run, not a failure', async () => {
   const vaultDir = mkTmp('tdx-vault-');
   const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');
-  const ignoreRules = { globs: [], maxBytes: 10 };
+  const ignoreRules = { maxBytes: 10 };
   const opts = { vaultDir, gitDir, committer, reason: 'test', now: 't', ignoreRules };
   fs.writeFileSync(path.join(vaultDir, 'small.md'), 'hi');
   await commitVault(opts);
   fs.writeFileSync(path.join(vaultDir, 'big.png'), 'x'.repeat(100)); // never tracked
-  assert.deepEqual(await commitVault(opts), { committed: false, changed: 0 });
+  assert.deepEqual(await commitVault(opts), { committed: false, changed: 0, skipped: [] });
   fs.writeFileSync(path.join(vaultDir, 'small.md'), 'x'.repeat(100)); // tracked, then outgrew it
-  assert.deepEqual(await commitVault(opts), { committed: false, changed: 0 });
+  assert.deepEqual(await commitVault(opts), { committed: false, changed: 0, skipped: [] });
 });
 
-test('commitVault: user ignore globs exclude matching files (Feature C)', async () => {
+test("commitVault: each user's rules leave out their own files only, slashes and all", async () => {
   const vaultDir = mkTmp('tdx-vault-');
   const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');
-  fs.mkdirSync(path.join(vaultDir, 'owner1'), { recursive: true });
-  fs.writeFileSync(path.join(vaultDir, 'owner1', 'keep.md'), 'k\n');
-  fs.writeFileSync(path.join(vaultDir, 'owner1', 'skip.pdf'), 'pdf');
+  for (const o of ['owner1', 'owner2']) {
+    fs.mkdirSync(path.join(vaultDir, o, 'Folder', 'Sub'), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, o, 'keep.md'), 'k\n');
+    fs.writeFileSync(path.join(vaultDir, o, 'skip.pdf'), 'pdf');
+    fs.writeFileSync(path.join(vaultDir, o, 'Folder', 'Sub', 'a.md'), 'a\n');
+  }
   const res = await commitVault({
     vaultDir,
     gitDir,
     committer,
     reason: 'test',
     now: 't',
-    ignoreRules: { globs: ['*.pdf'], maxBytes: null },
+    ignoreRules: { byOwner: { owner1: ['*.pdf', 'Folder/Sub/'] }, maxBytes: null },
+  });
+  assert.equal(res.committed, true);
+  const tracked = git(gitDir, ['ls-files']).split('\n');
+  assert.ok(tracked.includes('owner1/keep.md'));
+  assert.ok(!tracked.includes('owner1/skip.pdf'));
+  assert.ok(!tracked.includes('owner1/Folder/Sub/a.md')); // a pattern with a slash works too
+  assert.ok(tracked.includes('owner2/skip.pdf')); // owner1's rules aren't owner2's
+  assert.ok(tracked.includes('owner2/Folder/Sub/a.md'));
+});
+
+test('commitVault: a file a new rule covers is dropped from the next snapshot', async () => {
+  const vaultDir = mkTmp('tdx-vault-');
+  const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');
+  const proj = path.join(vaultDir, 'owner1', 'Book.scriv', 'Files');
+  fs.mkdirSync(proj, { recursive: true });
+  fs.writeFileSync(path.join(proj, 'x.rtf'), 'v1');
+  fs.writeFileSync(path.join(vaultDir, 'owner1', 'n.md'), 'n\n');
+  const opts = { vaultDir, gitDir, committer, reason: 'test', now: 't' };
+  await commitVault(opts);
+  assert.ok(git(gitDir, ['ls-files']).includes('owner1/Book.scriv/Files/x.rtf'));
+  fs.writeFileSync(path.join(proj, 'x.rtf'), 'v2'); // changed after the rule: still not kept
+  const res = await commitVault({
+    ...opts,
+    ignoreRules: { byOwner: { owner1: ['*.scriv/'] }, maxBytes: null },
   });
   assert.equal(res.committed, true);
   const tracked = git(gitDir, ['ls-files']);
-  assert.ok(tracked.includes('owner1/keep.md'));
-  assert.ok(!tracked.includes('skip.pdf')); // excluded by the user glob in info/exclude
+  assert.ok(!tracked.includes('Book.scriv'));
+  assert.ok(tracked.includes('owner1/n.md'));
+  assert.equal(fs.readFileSync(path.join(proj, 'x.rtf'), 'utf8'), 'v2'); // the file is untouched
+});
+
+test('commitVault: a git repository inside the vault is left out and named, not a failure', async () => {
+  const vaultDir = mkTmp('tdx-vault-');
+  const gitDir = path.join(mkTmp('tdx-git-'), 'vault.git');
+  const inner = (name: string) => {
+    const d = path.join(vaultDir, 'owner1', name);
+    fs.mkdirSync(d, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: d, env: { ...process.env, GIT_DIR: '.git' } });
+    fs.writeFileSync(path.join(d, 'x.md'), name);
+    return d;
+  };
+  inner('empty-repo'); // no commits: `git add -A` used to fail on it, stopping every snapshot
+  const full = inner('full-repo');
+  const env = { ...process.env, GIT_DIR: path.join(full, '.git'), GIT_WORK_TREE: full };
+  execFileSync('git', ['add', '-A'], { cwd: full, env });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x'], {
+    cwd: full,
+    env,
+  });
+  fs.writeFileSync(path.join(vaultDir, 'owner1', 'n.md'), 'n\n');
+  const res = await commitVault({ vaultDir, gitDir, committer, reason: 'test', now: 't' });
+  assert.equal(res.committed, true);
+  assert.deepEqual(res.skipped.sort(), ['owner1/empty-repo', 'owner1/full-repo']);
+  assert.deepEqual(git(gitDir, ['ls-files']).trim().split('\n'), ['owner1/n.md']);
 });
 
 test('snapshotVault: commits and records ok status when backups are enabled', async () => {
@@ -326,21 +382,35 @@ test('vaultGit: read/restore/purge guards are safe when backups are disabled', a
   sqlite.close();
 });
 
-test('snapshotVault: honors configured ignore rules (readIgnoreRules)', async () => {
+test("snapshotVault: honors each user's rules and records the repositories it left out", async () => {
   const vaultDir = mkTmp('tdx-vault-');
   const backupDir = mkTmp('tdx-backup-');
   process.env.VAULT_DIR = vaultDir;
   const { sqlite } = openDatabase(':memory:');
+  sqlite.prepare('UPDATE backup_config SET enabled = 1, dir = ? WHERE id = 1').run(backupDir);
   sqlite
-    .prepare('UPDATE backup_config SET enabled = 1, dir = ?, vault_ignore_rules = ? WHERE id = 1')
-    .run(backupDir, JSON.stringify({ globs: ['*.pdf'], maxBytes: null }));
+    .prepare(
+      "INSERT INTO users (id, username, email, password_hash, created_at, updated_at, ignore_rules) VALUES ('owner1', 'u1', 'u1@x', 'h', 't', 't', ?)",
+    )
+    .run(JSON.stringify(['*.pdf']));
+  const nested = path.join(vaultDir, 'owner1', 'repo');
+  fs.mkdirSync(nested, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: nested, env: { ...process.env, GIT_DIR: '.git' } });
   fs.mkdirSync(path.join(vaultDir, 'owner1'), { recursive: true });
   fs.writeFileSync(path.join(vaultDir, 'owner1', 'keep.md'), 'k\n');
   fs.writeFileSync(path.join(vaultDir, 'owner1', 'doc.pdf'), 'pdf');
   await snapshotVault(sqlite, { reason: 'save' });
   const tracked = git(path.join(backupDir, 'vault.git'), ['ls-files']);
   assert.ok(tracked.includes('owner1/keep.md'));
-  assert.ok(!tracked.includes('doc.pdf')); // configured glob applied via info/exclude
+  assert.ok(!tracked.includes('doc.pdf')); // the user's rule, applied via info/exclude
+  const cfg = sqlite
+    .prepare('SELECT vault_last_status, vault_skipped FROM backup_config')
+    .get() as {
+    vault_last_status: string;
+    vault_skipped: string;
+  };
+  assert.equal(cfg.vault_last_status, 'ok');
+  assert.deepEqual(JSON.parse(cfg.vault_skipped), ['owner1/repo']);
   sqlite.close();
 });
 
