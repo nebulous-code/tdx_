@@ -165,11 +165,9 @@ window.NoteDetail = {
       <div class="row2">
         <div v-if="store.folders.length || store.rootFolder()" class="field">
           <label>folder</label>
-          <select ref="folder" class="input" :class="kbCls('folder')" v-model="f.folderId" @focus="kbFocusRow('folder')" @keydown.esc.stop.prevent="blurField">
-            <!-- null IS the vault root on the wire; the base directory just gives it a name (n.16) -->
-            <option :value="null">{{ baseName }}</option>
-            <option v-for="fd in store.folders" :key="fd.id" :value="fd.id">{{ fd.glyph }} {{ fd.name }}</option>
-          </select>
+          <!-- null IS the vault root on the wire; the base directory just gives it a name (n.16) -->
+          <folder-picker ref="folder" :class="kbCls('folder')" :store="store" v-model="f.folderId"
+                         :none-label="baseName" @focus="kbFocusRow('folder')"></folder-picker>
         </div>
         <div class="field" :class="kbCls('review')">
           <label>review date</label>
