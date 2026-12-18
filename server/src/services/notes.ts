@@ -13,6 +13,7 @@ import { allocateReadableId, newId } from '../ids.js';
 import { type Matcher, readMatcher, refuseIgnored } from '../ignore-rules.js';
 import { type NoteJson, hashText, rowToNote } from '../schemas.js';
 import type { VaultGit } from '../vault-git.js';
+import { isCrossMount, moveNoteAcross } from '../vault-mounts.js';
 import {
   type VaultProblem,
   abs,
@@ -669,10 +670,18 @@ async function updateNoteUnlocked(
   const raw = fs.readFileSync(abs(owner, oldRel), 'utf8');
   checkIfMatch(ifMatch, hashText(parseNote(raw).body));
   const content = editNoteText(raw, { id, body: patch.body, review: patch.reviewAt });
-  // Write content in place, then atomically rename — so a crash never leaves two
-  // files sharing one frontmatter id (the old write-new + unlink-old window).
-  if (content !== raw) fs.writeFileSync(abs(owner, oldRel), content);
-  if (newRel !== oldRel) fs.renameSync(abs(owner, oldRel), abs(owner, newRel));
+  // Rename first, then write: a rename never leaves two files with one id, and one that can't be
+  // done leaves the edit unsaved too, rather than saving half of what was asked.
+  const [from, to] = [abs(owner, oldRel), abs(owner, newRel)];
+  let across = false;
+  try {
+    if (newRel !== oldRel) fs.renameSync(from, to);
+  } catch (err) {
+    if (!isCrossMount(err)) throw err;
+    across = true;
+  }
+  if (across) moveNoteAcross(id, from, to, raw, content);
+  else if (content !== raw) fs.writeFileSync(to, content);
   const note = await relinking(db, owner, () => scanFile(db, owner, newRel));
   if (patch.labels !== undefined) {
     await setNoteLabels(db, owner, id, patch.labels);

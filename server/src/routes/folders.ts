@@ -13,7 +13,7 @@ import {
 } from '../schemas.js';
 import { PreconditionFailed, etag } from '../services/concurrency.js';
 import { createFolder, deleteFolder, getFolder, updateFolder } from '../services/folders.js';
-import { denyAccess, ifMatchOf, refusedByRules } from './_access.js';
+import { denyAccess, ifMatchOf, refusedChange } from './_access.js';
 
 export default async function folderRoutes(app: FastifyInstance): Promise<void> {
   app.post(
@@ -55,7 +55,7 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
           request.body as Parameters<typeof createFolder>[2],
         );
       } catch (err) {
-        if (refusedByRules(reply, err)) return;
+        if (refusedChange(reply, err)) return;
         throw err;
       }
       return reply.code(201).header('etag', etag(folder.updatedAt)).send(folder);
@@ -92,7 +92,8 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
           'Partial update. Requires **write** scope. A name change moves the directory and re-paths its ' +
           'notes. Honors `If-Match`; a stale write returns **412** with the current entity under `current`. ' +
           "**409** if a rename or move would put the folder, or a note in it, where the user's ignore rules " +
-          'would hide it.',
+          'would hide it, if the folder is or holds a separate mount, or if it would move to another mount. ' +
+          'Only single notes can move between mounts.',
         tags: ['Folders'],
         params: IdParamSchema,
         body: FolderUpdateSchema,
@@ -125,7 +126,7 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
             .code(412)
             .send({ error: 'stale', current: await getFolder(app.db, request.user!.id, id) });
         }
-        if (refusedByRules(reply, err)) return;
+        if (refusedChange(reply, err)) return;
         throw err;
       }
     },
@@ -139,7 +140,7 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
         summary: 'Delete a folder',
         description:
           'Delete an **empty** folder. Requires **write** scope. A non-empty folder returns **409** — ' +
-          'move or delete its contents first. Returns 204 on success.',
+          'move or delete its contents first. So does one that is a separate mount. Returns 204 on success.',
         tags: ['Folders'],
         params: IdParamSchema,
         response: { 204: Type.Null(), 403: ErrorSchema, 404: ErrorSchema, 409: ErrorSchema },
@@ -148,7 +149,13 @@ export default async function folderRoutes(app: FastifyInstance): Promise<void> 
     async (request, reply) => {
       const { id } = request.params as { id: string };
       if (await denyAccess(app, request, reply, 'folder', id, 'write')) return;
-      const res = await deleteFolder(app.db, request.user!.id, id);
+      let res: Awaited<ReturnType<typeof deleteFolder>>;
+      try {
+        res = await deleteFolder(app.db, request.user!.id, id);
+      } catch (err) {
+        if (refusedChange(reply, err)) return;
+        throw err;
+      }
       if (res === 'not-empty')
         return reply.code(409).send({
           error: 'folder is not empty (it can hold files tdx does not list, such as images)',

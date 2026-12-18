@@ -5,6 +5,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { type Action, type ResourceType, accessLevel, denyStatus } from '../authz.js';
 import { IgnoredPathError } from '../ignore-rules.js';
 import { HiddenNoteError } from '../services/notes.js';
+import { CantMoveError } from '../vault-mounts.js';
 
 export async function denyAccess(
   app: FastifyInstance,
@@ -22,10 +23,16 @@ export async function denyAccess(
   return false;
 }
 
-// A change the owner's ignore rules stand in the way of (docs/IGNORE_RULES.md): replies 409 with
-// the reason and returns true, or returns false for any other error, for the caller to rethrow.
-export function refusedByRules(reply: FastifyReply, err: unknown): boolean {
-  if (!(err instanceof IgnoredPathError) && !(err instanceof HiddenNoteError)) return false;
+// A change that the owner's ignore rules (docs/IGNORE_RULES.md) or the vault's mounts
+// (docs/MOVE_BETWEEN_MOUNTS.md) stand in the way of: replies 409 with the reason and returns true,
+// or returns false for any other error, for the caller to rethrow.
+export function refusedChange(reply: FastifyReply, err: unknown): boolean {
+  if (
+    !(err instanceof IgnoredPathError) &&
+    !(err instanceof HiddenNoteError) &&
+    !(err instanceof CantMoveError)
+  )
+    return false;
   reply.code(409).send({ error: err.message });
   return true;
 }

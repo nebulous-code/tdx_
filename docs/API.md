@@ -158,13 +158,13 @@ Responses: 200, 403, 404
 
 ### `PUT /api/folders/{id}` — Update (or rename/move) a folder
 
-Partial update. Requires **write** scope. A name change moves the directory and re-paths its notes. Honors `If-Match`; a stale write returns **412** with the current entity under `current`. **409** if a rename or move would put the folder, or a note in it, where the user's ignore rules would hide it.
+Partial update. Requires **write** scope. A name change moves the directory and re-paths its notes. Honors `If-Match`; a stale write returns **412** with the current entity under `current`. **409** if a rename or move would put the folder, or a note in it, where the user's ignore rules would hide it, if the folder is or holds a separate mount, or if it would move to another mount. Only single notes can move between mounts.
 
 Responses: 200, 400, 403, 404, 409, 412
 
 ### `DELETE /api/folders/{id}` — Delete a folder
 
-Delete an **empty** folder. Requires **write** scope. A non-empty folder returns **409** — move or delete its contents first. Returns 204 on success.
+Delete an **empty** folder. Requires **write** scope. A non-empty folder returns **409** — move or delete its contents first. So does one that is a separate mount. Returns 204 on success.
 
 Responses: 204, 403, 404, 409
 
@@ -248,7 +248,7 @@ Responses: 200, 403, 404
 
 ### `PUT /api/notes/{id}` — Update a note
 
-Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you read as `If-Match`: if the file on disk has a different body by now, nothing is written and the response is **412** with the note as it is on disk under `current`. To replace that version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to version history first. **409** if a rename or move would put the file where the user's ignore rules would hide it.
+Partial update (rewrites the `.md` file). Requires **write** scope. Send the `bodyHash` you read as `If-Match`: if the file on disk has a different body by now, nothing is written and the response is **412** with the note as it is on disk under `current`. To replace that version, repeat the request with its `bodyHash` and `overwrite=true`, which saves it to version history first. **409** if a rename or move would put the file where the user's ignore rules would hide it, or a move to a folder on another mount can't be done. The note is then unchanged.
 
 Responses: 200, 403, 404, 409, 412, 500
 
